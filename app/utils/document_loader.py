@@ -211,6 +211,9 @@ def get_loader(
             "application/x-markdown",
         ]
         and file_ext not in _BINARY_FILE_EXTENSIONS
+        # JSON / JSON Lines must stay verbatim: the markdown loader would
+        # reflow the records as prose on the embedding path.
+        and file_ext not in _JSON_EXTENSIONS
     ):
         if raw_text:
             loader = TextLoader(filepath, autodetect_encoding=True)
@@ -237,7 +240,7 @@ def get_loader(
         raise ValueError(
             "Legacy .doc files are not supported. Please convert the document to .docx."
         )
-    elif file_ext == "eml" or file_content_type == "message/rfc822":
+    elif file_ext == "eml" or content_type == "message/rfc822":
         loader = EmailLoader(filepath)
     elif file_ext == "msg" or content_type in _OUTLOOK_MSG_CONTENT_TYPES:
         loader = OutlookMsgLoader(filepath)

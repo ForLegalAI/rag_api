@@ -2038,6 +2038,22 @@ def test_get_loader_eml_not_hijacked_by_markdown_mime(tmp_path):
     assert isinstance(loader, EmailLoader)
 
 
+@pytest.mark.parametrize(
+    "content_type",
+    ["message/rfc822; charset=utf-8", "Message/RFC822"],
+)
+def test_get_loader_eml_content_type_with_params_or_casing(tmp_path, content_type):
+    """An extensionless .eml is recognized by a parameterized or mixed-case type."""
+    from app.utils.document_loader import EmailLoader
+
+    file_path = tmp_path / "upload"
+    file_path.write_text(EML_SAMPLE, encoding="utf-8")
+
+    loader, known_type, _ = get_loader("upload", content_type, str(file_path))
+    assert isinstance(loader, EmailLoader)
+    assert known_type is True
+
+
 def test_email_loader_prepends_headers(tmp_path):
     from app.utils.document_loader import EmailLoader
 
@@ -2421,6 +2437,19 @@ def test_get_loader_json_lines_is_known_text(tmp_path, filename, content_type):
     file_path.write_text('{"a": 1}\n{"a": 2}\n', encoding="utf-8")
 
     loader, known_type, _ = get_loader(filename, content_type, str(file_path))
+
+    assert isinstance(loader, TextLoader)
+    assert known_type is True
+    assert loader.load()[0].page_content == '{"a": 1}\n{"a": 2}\n'
+
+
+@pytest.mark.parametrize("filename", ["data.json", "records.jsonl", "records.ndjson"])
+def test_get_loader_json_not_hijacked_by_markdown_mime(tmp_path, filename):
+    """A markdown Content-Type must not send JSON / JSON Lines to the markdown loader."""
+    file_path = tmp_path / filename
+    file_path.write_text('{"a": 1}\n{"a": 2}\n', encoding="utf-8")
+
+    loader, known_type, _ = get_loader(filename, "text/markdown", str(file_path))
 
     assert isinstance(loader, TextLoader)
     assert known_type is True
