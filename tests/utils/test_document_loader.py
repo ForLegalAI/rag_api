@@ -2038,6 +2038,22 @@ def test_get_loader_eml_not_hijacked_by_markdown_mime(tmp_path):
     assert isinstance(loader, EmailLoader)
 
 
+@pytest.mark.parametrize(
+    "content_type",
+    ["message/rfc822; charset=utf-8", "Message/RFC822"],
+)
+def test_get_loader_eml_content_type_with_params_or_casing(tmp_path, content_type):
+    """An extensionless .eml is recognized by a parameterized or mixed-case type."""
+    from app.utils.document_loader import EmailLoader
+
+    file_path = tmp_path / "upload"
+    file_path.write_text(EML_SAMPLE, encoding="utf-8")
+
+    loader, known_type, _ = get_loader("upload", content_type, str(file_path))
+    assert isinstance(loader, EmailLoader)
+    assert known_type is True
+
+
 def test_email_loader_prepends_headers(tmp_path):
     from app.utils.document_loader import EmailLoader
 
@@ -2379,3 +2395,62 @@ def test_image_ocr_loader_requires_api_key(tmp_path):
     ):
         with pytest.raises(RuntimeError, match="MISTRAL_API_KEY"):
             loader.load()
+
+
+# ---------------------------------------------------------------------------
+# .msg content-type aliases and JSON Lines
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        # Alias reported by some Windows clients with Outlook installed.
+        "application/x-msg",
+        # Parameters and casing must not defeat the match.
+        "Application/vnd.ms-outlook; charset=binary",
+    ],
+)
+def test_get_loader_msg_content_type_aliases(tmp_path, content_type):
+    from app.utils.document_loader import OutlookMsgLoader
+
+    file_path = tmp_path / "upload"
+    file_path.write_bytes(b"placeholder")
+
+    loader, known_type, _ = get_loader("upload", content_type, str(file_path))
+
+    assert isinstance(loader, OutlookMsgLoader)
+    assert known_type is True
+
+
+@pytest.mark.parametrize(
+    "filename, content_type",
+    [
+        ("records.jsonl", "application/octet-stream"),
+        ("records.ndjson", "application/octet-stream"),
+        ("records", "application/x-ndjson"),
+        ("records", "application/jsonl"),
+    ],
+)
+def test_get_loader_json_lines_is_known_text(tmp_path, filename, content_type):
+    file_path = tmp_path / filename
+    file_path.write_text('{"a": 1}\n{"a": 2}\n', encoding="utf-8")
+
+    loader, known_type, _ = get_loader(filename, content_type, str(file_path))
+
+    assert isinstance(loader, TextLoader)
+    assert known_type is True
+    assert loader.load()[0].page_content == '{"a": 1}\n{"a": 2}\n'
+
+
+@pytest.mark.parametrize("filename", ["data.json", "records.jsonl", "records.ndjson"])
+def test_get_loader_json_not_hijacked_by_markdown_mime(tmp_path, filename):
+    """A markdown Content-Type must not send JSON / JSON Lines to the markdown loader."""
+    file_path = tmp_path / filename
+    file_path.write_text('{"a": 1}\n{"a": 2}\n', encoding="utf-8")
+
+    loader, known_type, _ = get_loader(filename, "text/markdown", str(file_path))
+
+    assert isinstance(loader, TextLoader)
+    assert known_type is True
+    assert loader.load()[0].page_content == '{"a": 1}\n{"a": 2}\n'

@@ -69,6 +69,25 @@ _BINARY_FILE_EXTENSIONS = (
     | _IMAGE_EXTENSIONS
 )
 
+# .msg content types: the registered one, plus the alias some Windows clients
+# with Outlook installed report.
+_OUTLOOK_MSG_CONTENT_TYPES = frozenset(
+    {"application/vnd.ms-outlook", "application/x-msg"}
+)
+
+# JSON and JSON Lines / NDJSON, loaded verbatim as text.
+_JSON_EXTENSIONS = frozenset({"json", "jsonl", "ndjson"})
+_JSON_CONTENT_TYPES = frozenset(
+    {
+        "application/json",
+        "application/jsonl",
+        "application/jsonlines",
+        "application/x-jsonlines",
+        "application/ndjson",
+        "application/x-ndjson",
+    }
+)
+
 
 def detect_file_encoding(filepath: str) -> str:
     """
@@ -130,6 +149,7 @@ def get_loader(
     better vector search quality.
     """
     file_ext = filename.split(".")[-1].lower()
+    content_type = (file_content_type or "").split(";", 1)[0].strip().lower()
     known_type = True
 
     # File Content Type reference:
@@ -191,6 +211,9 @@ def get_loader(
             "application/x-markdown",
         ]
         and file_ext not in _BINARY_FILE_EXTENSIONS
+        # JSON / JSON Lines must stay verbatim: the markdown loader would
+        # reflow the records as prose on the embedding path.
+        and file_ext not in _JSON_EXTENSIONS
     ):
         if raw_text:
             loader = TextLoader(filepath, autodetect_encoding=True)
@@ -217,9 +240,9 @@ def get_loader(
         raise ValueError(
             "Legacy .doc files are not supported. Please convert the document to .docx."
         )
-    elif file_ext == "eml" or file_content_type == "message/rfc822":
+    elif file_ext == "eml" or content_type == "message/rfc822":
         loader = EmailLoader(filepath)
-    elif file_ext == "msg" or file_content_type == "application/vnd.ms-outlook":
+    elif file_ext == "msg" or content_type in _OUTLOOK_MSG_CONTENT_TYPES:
         loader = OutlookMsgLoader(filepath)
     elif file_ext in _IMAGE_EXTENSIONS or file_content_type in [
         "image/png",
@@ -236,7 +259,7 @@ def get_loader(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ]:
         loader = UnstructuredExcelLoader(filepath)
-    elif file_ext == "json" or file_content_type == "application/json":
+    elif file_ext in _JSON_EXTENSIONS or content_type in _JSON_CONTENT_TYPES:
         loader = TextLoader(filepath, autodetect_encoding=True)
     elif file_ext in known_source_ext or (
         file_content_type and file_content_type.find("text/") >= 0
