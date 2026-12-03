@@ -64,38 +64,9 @@ _IMAGE_EXTENSIONS = frozenset(
 # so it belongs here too, as do raster image formats.
 _BINARY_FILE_EXTENSIONS = (
     frozenset(
-        {
-            "pdf",
-            "doc",
-            "docx",
-            "xls",
-            "xlsx",
-            "xlsm",
-            "xlsb",
-            "ppt",
-            "pptx",
-            "epub",
-            "msg",
-            "eml",
-            "rtf",
-        }
+        {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "msg", "eml", "rtf"}
     )
     | _IMAGE_EXTENSIONS
-)
-
-# Spreadsheet formats read by UnstructuredExcelLoader: .xlsx/.xlsm via openpyxl,
-# legacy .xls via xlrd. Binary .xlsb is not among them (see ExcelBinaryLoader).
-_EXCEL_EXTENSIONS = frozenset({"xls", "xlsx", "xlsm"})
-_EXCEL_BINARY_CONTENT_TYPE = "application/vnd.ms-excel.sheet.binary.macroenabled.12"
-
-# Compared lowercased: browsers and OS registries disagree on the casing of the
-# macro-enabled types (IANA "macroEnabled" vs. freedesktop "macroenabled").
-_EXCEL_CONTENT_TYPES = frozenset(
-    {
-        "application/vnd.ms-excel",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        "application/vnd.ms-excel.sheet.macroenabled.12",
-    }
 )
 
 # .msg content types: the registered one, plus the alias some Windows clients
@@ -280,9 +251,10 @@ def get_loader(
     ]:
         # Standalone images (scanned exhibits, screenshots) run through OCR.
         loader = ImageOCRLoader(filepath)
-    elif file_ext == "xlsb" or content_type == _EXCEL_BINARY_CONTENT_TYPE:
-        loader = ExcelBinaryLoader(filepath)
-    elif file_ext in _EXCEL_EXTENSIONS or content_type in _EXCEL_CONTENT_TYPES:
+    elif file_ext in ["xls", "xlsx"] or file_content_type in [
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ]:
         loader = UnstructuredExcelLoader(filepath)
     elif file_ext in _JSON_EXTENSIONS or content_type in _JSON_CONTENT_TYPES:
         loader = TextLoader(filepath, autodetect_encoding=True)
@@ -1215,64 +1187,6 @@ class PandocDocxLoader:
             text = _combine_headers_and_body(header_block, text)
 
         return [Document(page_content=text, metadata={"source": self.filepath})]
-
-    def lazy_load(self) -> Iterator[Document]:
-        yield from self.load()
-
-
-def _format_excel_cell(value) -> str:
-    """Render a calamine cell value as text (``300.0`` -> ``300``, ``None`` -> ``""``)."""
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "TRUE" if value else "FALSE"
-    if isinstance(value, float) and value.is_integer():
-        return str(int(value))
-    return str(value).strip()
-
-
-class ExcelBinaryLoader:
-    """Load an Excel Binary Workbook (``.xlsb``) as a single Document.
-
-    ``UnstructuredExcelLoader`` reads every ZIP-based workbook with openpyxl,
-    which only understands the XML parts of ``.xlsx``/``.xlsm``; an ``.xlsb``
-    keeps its sheets in binary ``.bin`` parts and fails with "File contains no
-    valid workbook part". python-calamine reads them. Each non-empty sheet
-    becomes a ``Sheet: <name>`` block with one tab-separated line per row.
-    """
-
-    def __init__(self, filepath: str):
-        self.filepath = filepath
-
-    def load(self) -> List[Document]:
-        try:
-            from python_calamine import CalamineWorkbook
-        except ImportError as e:
-            raise ImportError(
-                "python-calamine is required to extract .xlsb files. "
-                "Please install 'python-calamine'."
-            ) from e
-
-        workbook = CalamineWorkbook.from_path(self.filepath)
-        try:
-            blocks = []
-            for name in workbook.sheet_names:
-                rows = workbook.get_sheet_by_name(name).to_python(skip_empty_area=True)
-                lines = []
-                for row in rows:
-                    cells = [_format_excel_cell(v) for v in row]
-                    while cells and not cells[-1]:
-                        cells.pop()
-                    if cells:
-                        lines.append("\t".join(cells))
-                if lines:
-                    blocks.append(f"Sheet: {name}\n" + "\n".join(lines))
-        finally:
-            workbook.close()
-
-        return [
-            Document(page_content="\n\n".join(blocks), metadata={"source": self.filepath})
-        ]
 
     def lazy_load(self) -> Iterator[Document]:
         yield from self.load()

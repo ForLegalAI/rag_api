@@ -1264,8 +1264,6 @@ def test_get_loader_raw_text_leaves_pdf_alone(tmp_path):
         ("report.docx", "PandocDocxLoader"),
         ("book.epub", "UnstructuredEPubLoader"),
         ("data.xlsx", "UnstructuredExcelLoader"),
-        ("macros.xlsm", "UnstructuredExcelLoader"),
-        ("binary.xlsb", "ExcelBinaryLoader"),
         ("slides.pptx", "UnstructuredPowerPointLoader"),
     ],
 )
@@ -2384,35 +2382,28 @@ def test_image_ocr_loader_requires_api_key(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# .xlsm / .xlsb / JSON Lines and content-type aliases
+# .msg content-type aliases and JSON Lines
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    "filename, content_type, expected_loader_name",
+    "content_type",
     [
-        # Extension alone is enough (LibreChat keeps the original file name).
-        ("macros.xlsm", "application/octet-stream", "UnstructuredExcelLoader"),
-        ("binary.xlsb", "application/octet-stream", "ExcelBinaryLoader"),
-        # Content type alone, in both casings browsers and OS registries use.
-        ("upload", "application/vnd.ms-excel.sheet.macroEnabled.12", "UnstructuredExcelLoader"),
-        ("upload", "application/vnd.ms-excel.sheet.macroenabled.12", "UnstructuredExcelLoader"),
-        ("upload", "application/vnd.ms-excel.sheet.binary.macroEnabled.12", "ExcelBinaryLoader"),
-        ("upload", "application/vnd.ms-excel.sheet.binary.macroenabled.12", "ExcelBinaryLoader"),
-        # .msg alias reported by some Windows clients with Outlook installed.
-        ("upload", "application/x-msg", "OutlookMsgLoader"),
-        ("upload", "application/vnd.ms-outlook; charset=binary", "OutlookMsgLoader"),
+        # Alias reported by some Windows clients with Outlook installed.
+        "application/x-msg",
+        # Parameters and casing must not defeat the match.
+        "Application/vnd.ms-outlook; charset=binary",
     ],
 )
-def test_get_loader_spreadsheet_and_msg_routing(
-    tmp_path, filename, content_type, expected_loader_name
-):
-    file_path = tmp_path / filename
+def test_get_loader_msg_content_type_aliases(tmp_path, content_type):
+    from app.utils.document_loader import OutlookMsgLoader
+
+    file_path = tmp_path / "upload"
     file_path.write_bytes(b"placeholder")
 
-    loader, known_type, _ = get_loader(filename, content_type, str(file_path))
+    loader, known_type, _ = get_loader("upload", content_type, str(file_path))
 
-    assert type(loader).__name__ == expected_loader_name
+    assert isinstance(loader, OutlookMsgLoader)
     assert known_type is True
 
 
@@ -2434,100 +2425,3 @@ def test_get_loader_json_lines_is_known_text(tmp_path, filename, content_type):
     assert isinstance(loader, TextLoader)
     assert known_type is True
     assert loader.load()[0].page_content == '{"a": 1}\n{"a": 2}\n'
-
-
-def test_xlsm_loads_through_excel_loader(tmp_path):
-    """A real macro-enabled workbook (macroEnabled main part) extracts its cells."""
-    import zipfile
-
-    import openpyxl
-
-    xlsx_path = tmp_path / "book.xlsx"
-    wb = openpyxl.Workbook()
-    wb.active.append(["Klient", "Částka"])
-    wb.active.append(["Novák s.r.o.", 1200])
-    wb.save(xlsx_path)
-
-    xlsm_path = tmp_path / "book.xlsm"
-    with zipfile.ZipFile(xlsx_path) as src, zipfile.ZipFile(xlsm_path, "w") as dst:
-        for item in src.infolist():
-            data = src.read(item.filename)
-            if item.filename == "[Content_Types].xml":
-                data = data.replace(
-                    b"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
-                    b"application/vnd.ms-excel.sheet.macroEnabled.main+xml",
-                )
-            dst.writestr(item, data)
-
-    loader, _, _ = get_loader(
-        "book.xlsm",
-        "application/vnd.ms-excel.sheet.macroEnabled.12",
-        str(xlsm_path),
-        raw_text=True,
-    )
-    text = loader.load()[0].page_content
-
-    assert "Novák s.r.o." in text
-    assert "1200" in text
-
-
-def _fake_calamine(sheets):
-    """A stand-in python_calamine module whose workbook holds ``sheets``."""
-    workbook = MagicMock()
-    workbook.sheet_names = list(sheets)
-    workbook.get_sheet_by_name.side_effect = lambda name: SimpleNamespace(
-        to_python=lambda skip_empty_area=True: sheets[name]
-    )
-    module = MagicMock()
-    module.CalamineWorkbook.from_path.return_value = workbook
-    return module, workbook
-
-
-def test_excel_binary_loader_renders_sheets_as_tab_separated_blocks(tmp_path):
-    from app.utils.document_loader import ExcelBinaryLoader
-
-    file_path = tmp_path / "book.xlsb"
-    file_path.write_bytes(b"placeholder")
-    module, workbook = _fake_calamine(
-        {
-            "Faktury": [
-                ["Číslo", "Částka", "Zaplaceno", ""],
-                ["F-001", 1200.0, True, None],
-                ["F-002", 300.5, False, ""],
-            ],
-            "Prázdný": [["", None]],
-            "Souhrn": [["Celkem", 1500.5]],
-        }
-    )
-
-    with patch.dict("sys.modules", {"python_calamine": module}):
-        docs = ExcelBinaryLoader(str(file_path)).load()
-
-    assert len(docs) == 1
-    assert docs[0].page_content == (
-        "Sheet: Faktury\n"
-        "Číslo\tČástka\tZaplaceno\n"
-        "F-001\t1200\tTRUE\n"
-        "F-002\t300.5\tFALSE\n"
-        "\n"
-        "Sheet: Souhrn\n"
-        "Celkem\t1500.5"
-    )
-    assert docs[0].metadata == {"source": str(file_path)}
-    module.CalamineWorkbook.from_path.assert_called_once_with(str(file_path))
-    workbook.close.assert_called_once()
-
-
-def test_excel_binary_loader_closes_workbook_on_error(tmp_path):
-    from app.utils.document_loader import ExcelBinaryLoader
-
-    file_path = tmp_path / "book.xlsb"
-    file_path.write_bytes(b"placeholder")
-    module, workbook = _fake_calamine({"Sheet1": []})
-    workbook.get_sheet_by_name.side_effect = RuntimeError("corrupt sheet")
-
-    with patch.dict("sys.modules", {"python_calamine": module}):
-        with pytest.raises(RuntimeError, match="corrupt sheet"):
-            ExcelBinaryLoader(str(file_path)).load()
-
-    workbook.close.assert_called_once()
