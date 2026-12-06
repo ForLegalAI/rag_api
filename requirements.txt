@@ -23,7 +23,7 @@ docx2txt==0.9
 python-docx==1.2.0  # .docx header/footer extraction (pandoc drops them)
 pypandoc==1.17
 python-oxmsg==0.0.2  # .msg (Outlook) extraction; also a transitive of unstructured
-Pillow==12.3.0  # normalize standalone images (incl. multi-page TIFF) for OCR
+Pillow==13.0.0  # normalize standalone images (incl. multi-page TIFF) for OCR
 PyJWT==2.15.1
 asyncpg==0.29.0
 python-multipart==0.0.32
