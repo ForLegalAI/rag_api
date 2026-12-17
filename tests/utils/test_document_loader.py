@@ -34,18 +34,20 @@ def test_get_loader_text(tmp_path):
 
 
 def test_process_documents():
+    # process_documents reads stored chunks, whose pages are numbered from 0.
     docs = [
         Document(
-            page_content="Page 1 content", metadata={"source": "dummy.txt", "page": 1}
+            page_content="Page 1 content", metadata={"source": "dummy.txt", "page": 0}
         ),
         Document(
-            page_content="Page 2 content", metadata={"source": "dummy.txt", "page": 2}
+            page_content="Page 2 content", metadata={"source": "dummy.txt", "page": 1}
         ),
     ]
     processed = process_documents(docs)
     assert "dummy.txt" in processed
-    assert "# PAGE 1" in processed
-    assert "# PAGE 2" in processed
+    assert "# PAGE 1\n\nPage 1 content" in processed
+    assert "# PAGE 2\n\nPage 2 content" in processed
+    assert "# PAGE 3" not in processed
 
 
 def test_safe_pdf_loader_class():

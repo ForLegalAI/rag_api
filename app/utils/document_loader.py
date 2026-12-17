@@ -14,6 +14,9 @@ import chardet
 
 from langchain_core.documents import Document
 
+from app.utils.errors import ReaderMisconfigured, ReaderUnavailable
+from app.utils.zfo import ZFO_EXTENSIONS, ZFO_MEDIA_TYPE, ZfoLoader
+from app.utils.containers import strip_chunk_context_line
 from app.config import (
     known_source_ext,
     CHUNK_OVERLAP,
@@ -67,6 +70,14 @@ _BINARY_FILE_EXTENSIONS = (
         {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "msg", "eml", "rtf"}
     )
     | _IMAGE_EXTENSIONS
+    | ZFO_EXTENSIONS
+)
+
+# ASiC signature containers (ZIP). Not read yet: a ZIP needs its own safety
+# limits (entry count, compression ratio, never extracting by entry name).
+_ASIC_EXTENSIONS = frozenset({"asice", "asics", "sce", "scs"})
+_ASIC_CONTENT_TYPES = frozenset(
+    {"application/vnd.etsi.asic-e+zip", "application/vnd.etsi.asic-s+zip"}
 )
 
 # .msg content types: the registered one, plus the alias some Windows clients
@@ -133,6 +144,24 @@ def cleanup_temp_encoding_file(loader) -> None:
             logger.warning(f"Failed to remove temporary UTF-8 file: {e}")
 
 
+def _converted_copy(filepath: str):
+    """A new UTF-8 copy of ``filepath``, open for writing (kept on close).
+
+    Beside the original when that directory is writable, so a copy of an
+    attachment stays in its container's private directory and is never left
+    in the shared temp dir; otherwise (a read-only upload mount) in the
+    default temp dir, as before.
+    """
+    options = dict(mode="w", encoding="utf-8", suffix=".csv", delete=False)
+    directory = os.path.dirname(filepath)
+    if directory and os.path.isdir(directory):
+        try:
+            return tempfile.NamedTemporaryFile(dir=directory, **options)
+        except OSError:
+            pass
+    return tempfile.NamedTemporaryFile(**options)
+
+
 def get_loader(
     filename: str,
     file_content_type: str,
@@ -154,7 +183,18 @@ def get_loader(
 
     # File Content Type reference:
     # ref.: https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/MIME_types/Common_types
-    if file_ext == "pdf" or file_content_type == "application/pdf":
+    if file_ext in _ASIC_EXTENSIONS or content_type in _ASIC_CONTENT_TYPES:
+        raise ValueError(
+            "ASiC containers (.asice, .asics, .sce, .scs) are not supported yet. "
+            "Please upload the signed document itself."
+        )
+    if file_ext in ZFO_EXTENSIONS or (
+        content_type == ZFO_MEDIA_TYPE and file_ext not in _BINARY_FILE_EXTENSIONS
+    ):
+        # A Czech data-box message: the envelope, then its attached files, each
+        # read by the loader a standalone upload of it would get.
+        loader = ZfoLoader(filepath, filename, raw_text=raw_text)
+    elif file_ext == "pdf" or file_content_type == "application/pdf":
         loader = SafePyPDFLoader(filepath)
     elif file_ext == "csv" or file_content_type == "text/csv":
         # Detect encoding for CSV files
@@ -165,9 +205,7 @@ def get_loader(
             # to avoid holding the entire file in memory as a single string
             temp_file = None
             try:
-                with tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", suffix=".csv", delete=False
-                ) as temp_file:
+                with _converted_copy(filepath) as temp_file:
                     with open(
                         filepath, "r", encoding=encoding, errors="replace"
                     ) as original_file:
@@ -310,6 +348,7 @@ def remove_non_utf8(text: str) -> str:
 def process_documents(documents: List[Document]) -> str:
     processed_text = ""
     last_page: Optional[int] = None
+    last_part = None
     doc_basename = ""
 
     for doc in documents:
@@ -321,11 +360,24 @@ def process_documents(documents: List[Document]) -> str:
 
     for doc in documents:
         current_page = doc.metadata.get("page")
-        if current_page and current_page != last_page:
-            processed_text += f"\n# PAGE {doc.metadata['page']}\n\n"
+        # Stored chunks number pages from 0 (see _prepare_documents_sync);
+        # the header shows them from 1, as a reader counts.
+        if (
+            isinstance(current_page, int)
+            and not isinstance(current_page, bool)
+            and current_page != last_page
+        ):
+            processed_text += f"\n# PAGE {current_page + 1}\n\n"
             last_page = current_page
 
-        new_content = doc.page_content
+        # The line /embed puts before a container attachment's chunks is for
+        # search; the full text reads without it (and its overlap then matches).
+        new_content = strip_chunk_context_line(doc.page_content, doc.metadata)
+        # A container's parts (its envelope, each attachment) start on their own.
+        part = (doc.metadata.get("part"), doc.metadata.get("attachment"))
+        if last_part is not None and part != last_part:
+            processed_text = processed_text.rstrip("\n") + "\n\n"
+        last_part = part
         if processed_text.endswith(new_content[:CHUNK_OVERLAP]):
             processed_text += new_content[CHUNK_OVERLAP:]
         else:
@@ -344,12 +396,12 @@ def _mistral_ocr_client():
     try:
         from mistralai.client import Mistral
     except Exception as e:
-        raise RuntimeError(
+        raise ReaderMisconfigured(
             "mistralai package is required for OCR. Please install 'mistralai>=2.0.0' and set MISTRAL_API_KEY."
         ) from e
 
     if not MISTRAL_API_KEY:
-        raise RuntimeError(
+        raise ReaderMisconfigured(
             "MISTRAL_API_KEY is not set. Please configure it in environment variables."
         )
 
@@ -384,20 +436,98 @@ def _ocr_retries():
     )
 
 
+# HTTP statuses that say the OCR service, not the file, is the problem.
+_OCR_OUTAGE_STATUSES = frozenset({408, 425, 429})
+# HTTP statuses that say this service's OCR key is wrong (invalid, revoked,
+# not allowed): a setting to fix, not something a retry mends.
+_OCR_REFUSED_STATUSES = frozenset({401, 403})
+
+
+def _ocr_outage(exc: BaseException) -> Optional[str]:
+    """Why an OCR call failed, when it is the service's fault and not the file's.
+
+    Returns None for anything else (a 400 for a damaged or encrypted file, a
+    bug), which keeps propagating as it is.
+    """
+    import httpx
+
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and (
+        status_code in _OCR_OUTAGE_STATUSES or status_code >= 500
+    ):
+        return f"answered HTTP {status_code}"
+    if isinstance(exc, httpx.TimeoutException):
+        return "timed out"
+    if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)):
+        return "could not be reached"
+    if isinstance(exc, httpx.ProxyError):
+        # A proxy failing the connection (e.g. 503 on CONNECT) is usually
+        # passing; a 503 lets the caller retry.
+        return "could not be reached through the proxy"
+    if type(exc).__name__ == "NoResponseError":  # mistralai: no response at all
+        return "sent no response"
+    return None
+
+
+def _ocr_misconfiguration(exc: BaseException) -> Optional[str]:
+    """Why an OCR call failed, when this service's settings are at fault: the
+    key refused, a proxy or URL that cannot work. None for anything else."""
+    import httpx
+
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        if status_code in _OCR_REFUSED_STATUSES:
+            return f"Mistral OCR refused the API key (HTTP {status_code}); check MISTRAL_API_KEY"
+        if status_code in (404, 405):
+            return f"Mistral OCR was not found (HTTP {status_code}); check MISTRAL_SERVER_URL"
+        if status_code == 407:
+            return "the proxy in front of Mistral OCR requires authentication (HTTP 407)"
+        if status_code < 400:
+            # A success status without an OCR response: a captive portal or a
+            # wrong MISTRAL_SERVER_URL answering instead of Mistral.
+            return (
+                f"Mistral OCR answered something that is not an OCR response "
+                f"(HTTP {status_code}); check MISTRAL_SERVER_URL and any proxy"
+            )
+    if isinstance(
+        exc,
+        (
+            httpx.UnsupportedProtocol,
+            httpx.LocalProtocolError,
+            httpx.TooManyRedirects,
+            httpx.DecodingError,
+            httpx.InvalidURL,
+        ),
+    ):
+        return f"Mistral OCR cannot be called with these settings ({type(exc).__name__}); check MISTRAL_SERVER_URL and any proxy"
+    return None
+
+
 def _ocr_pages(client, document_payload: dict, include_image_base64: bool = False, **request_kwargs) -> list:
     """Run one Mistral OCR request and return the raw response pages (possibly empty).
 
-    Transient failures are retried (see :func:`_ocr_retries`); other errors
-    propagate unlogged, as each caller decides how severe a failure is.
+    Transient failures are retried (see :func:`_ocr_retries`). When they
+    persist, or the service cannot be reached, :class:`ReaderUnavailable` is
+    raised so the routes answer 503. Other errors propagate unlogged, as each
+    caller decides how severe a failure is.
     """
-    ocr_response = client.ocr.process(
-        model=MISTRAL_OCR_MODEL,
-        document=document_payload,
-        include_image_base64=include_image_base64,
-        include_blocks=False,  # paragraph bounding boxes are unused; keep responses small
-        retries=_ocr_retries(),
-        **request_kwargs,
-    )
+    try:
+        ocr_response = client.ocr.process(
+            model=MISTRAL_OCR_MODEL,
+            document=document_payload,
+            include_image_base64=include_image_base64,
+            include_blocks=False,  # paragraph bounding boxes are unused; keep responses small
+            retries=_ocr_retries(),
+            **request_kwargs,
+        )
+    except Exception as e:
+        cause = _ocr_outage(e)
+        if cause is not None:
+            raise ReaderUnavailable(f"Mistral OCR {cause}") from e
+        fault = _ocr_misconfiguration(e)
+        if fault is not None:
+            raise ReaderMisconfigured(fault) from e
+        raise
     pages = _field(ocr_response, "pages")
     return list(pages) if pages else []
 
@@ -1151,7 +1281,7 @@ class PandocDocxLoader:
         try:
             import pypandoc
         except Exception as e:
-            raise RuntimeError(
+            raise ReaderMisconfigured(
                 "pypandoc is required to extract .docx text via pandoc. "
                 "Please install 'pypandoc' and ensure the pandoc binary is available."
             ) from e
@@ -1263,7 +1393,7 @@ class OutlookMsgLoader:
         try:
             from oxmsg import Message
         except Exception as e:
-            raise RuntimeError(
+            raise ReaderMisconfigured(
                 "python-oxmsg is required to extract .msg files. "
                 "Please install 'python-oxmsg'."
             ) from e
