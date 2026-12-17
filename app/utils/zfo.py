@@ -189,7 +189,7 @@ def read_message(
     status = _child_text(container, "dmMessageStatus") or message.envelope.get(
         "dmMessageStatus"
     )
-    if status and status.isdigit():
+    if status and status.isascii() and status.isdigit() and len(status) <= 3:
         message.status = int(status)
     for event in container.iter():
         if _local(event.tag) == "dmEvent":
@@ -221,7 +221,8 @@ def read_message(
             n = counters.get(key, 1)
             while True:
                 n += 1
-                name = f"{path.stem} ({n}){path.suffix}"
+                suffix = f" ({n}){path.suffix}"
+                name = path.stem[: _MAX_NAME - len(suffix)] + suffix
                 if name.lower() not in taken:
                     break
             counters[key] = n
@@ -437,10 +438,10 @@ def _parse_time(value: Optional[str]) -> Optional[datetime]:
         return None
     try:
         moment = datetime.fromisoformat(value)
-    except ValueError:
+        if moment.tzinfo is not None and _PRAGUE is not None:
+            moment = moment.astimezone(_PRAGUE)
+    except (ValueError, OverflowError):  # 0001-01-01T00:00+14:00 overflows
         return None
-    if moment.tzinfo is not None and _PRAGUE is not None:
-        moment = moment.astimezone(_PRAGUE)
     return moment
 
 
@@ -513,7 +514,12 @@ def _attachment(
         elif local == "dmXMLContent":
             if not PurePosixPath(name).suffix:
                 name += ".xml"
-            data = b"".join(ET.tostring(part, encoding="utf-8") for part in child)
+            try:
+                data = b"".join(ET.tostring(part, encoding="utf-8") for part in child)
+            except RecursionError:
+                raise NotADataBoxMessage(
+                    f"This .zfo file is damaged: its attachment {name!r} is nested too deeply."
+                ) from None
             if budget[0] is not None and len(data) > budget[0]:
                 data, skipped = b"", TOO_LARGE
     if budget[0] is not None:

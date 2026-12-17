@@ -91,17 +91,57 @@ def _is_fatal(exc: BaseException) -> bool:
 
 def _reason(exc: BaseException, name: str, paths: Sequence[str]) -> str:
     """The loader's message, fit for the envelope: one line, short, and with
-    no temporary path in it (those are replaced by the attachment's name)."""
+    no temporary path or file name in it (replaced by the attachment's name).
+
+    A service's error (it has an HTTP ``status_code``, e.g. Mistral's) is
+    reduced to its status: its body is the service's text, not the file's,
+    and the envelope is indexed.
+    """
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return f"HTTP {status_code}"
     text = str(exc)
-    for path in sorted(paths, key=len, reverse=True):
-        if path:
-            text = re.sub(re.escape(path) + r"[^\s'\":,;()\[\]]*", name, text)
+    for path in sorted((p for p in paths if p), key=len, reverse=True):
+        pattern = re.escape(path)
+        if os.sep in path:  # a directory or full path: whatever follows it too
+            pattern += r"[^\s'\":,;()\[\]]*"
+        text = re.sub(pattern, lambda _match: name, text)
     text = _WHITESPACE.sub(" ", text).strip() or type(exc).__name__
     return text if len(text) <= 300 else text[:299] + "…"
 
 
 # Byte-order marks of text in UTF-16 / UTF-32 (NUL bytes there are text).
 _TEXT_BOMS = (b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")
+
+
+def chunk_context_line(metadata: dict, page) -> Optional[str]:
+    """The line /embed puts before each chunk of a file read out of a container.
+
+    LibreChat's file search shows the model only the container's file name
+    and the chunk text, so a chunk of an attached PDF would not say which
+    message it came with; this line says it, and the embedding knows it too.
+    Only for attachment chunks that carry ``container_context``; ``page`` is
+    the loader's (1-based) number.
+    """
+    if metadata.get("part") != "attachment" or not metadata.get("container_context"):
+        return None
+    where = f"příloha {metadata.get('attachment') or ''}".rstrip()
+    if isinstance(page, int) and not isinstance(page, bool) and page > 0:
+        where += f", s. {page}"
+    return f"[{metadata['container_context']} · {where}]"
+
+
+def strip_chunk_context_line(text: str, metadata: dict) -> str:
+    """``text`` without the line :func:`chunk_context_line` put before it."""
+    context = (metadata or {}).get("container_context")
+    if (
+        context
+        and (metadata or {}).get("part") == "attachment"
+        and text.startswith(f"[{context} · ")
+        and "\n" in text
+    ):
+        return text.split("\n", 1)[1]
+    return text
 
 
 def _looks_binary(data: bytes) -> bool:
@@ -203,7 +243,9 @@ def _read_one(
                 raise
             result.problem = UNREADABLE
             result.detail = _reason(
-                exc, contained.name, (workdir, path, tempfile.gettempdir())
+                exc,
+                contained.name,
+                (workdir, path, tempfile.gettempdir(), os.path.basename(path)),
             )
             return
         for document in documents:

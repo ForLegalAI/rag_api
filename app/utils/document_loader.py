@@ -16,6 +16,7 @@ from langchain_core.documents import Document
 
 from app.utils.errors import ReaderMisconfigured, ReaderUnavailable
 from app.utils.zfo import ZFO_EXTENSIONS, ZFO_MEDIA_TYPE, ZfoLoader
+from app.utils.containers import strip_chunk_context_line
 from app.config import (
     known_source_ext,
     CHUNK_OVERLAP,
@@ -143,6 +144,24 @@ def cleanup_temp_encoding_file(loader) -> None:
             logger.warning(f"Failed to remove temporary UTF-8 file: {e}")
 
 
+def _converted_copy(filepath: str):
+    """A new UTF-8 copy of ``filepath``, open for writing (kept on close).
+
+    Beside the original when that directory is writable, so a copy of an
+    attachment stays in its container's private directory and is never left
+    in the shared temp dir; otherwise (a read-only upload mount) in the
+    default temp dir, as before.
+    """
+    options = dict(mode="w", encoding="utf-8", suffix=".csv", delete=False)
+    directory = os.path.dirname(filepath)
+    if directory and os.path.isdir(directory):
+        try:
+            return tempfile.NamedTemporaryFile(dir=directory, **options)
+        except OSError:
+            pass
+    return tempfile.NamedTemporaryFile(**options)
+
+
 def get_loader(
     filename: str,
     file_content_type: str,
@@ -186,16 +205,7 @@ def get_loader(
             # to avoid holding the entire file in memory as a single string
             temp_file = None
             try:
-                # Next to the original, so a converted copy stays in the same
-                # (private) directory and is never left in the shared temp dir.
-                directory = os.path.dirname(filepath)
-                with tempfile.NamedTemporaryFile(
-                    mode="w",
-                    encoding="utf-8",
-                    suffix=".csv",
-                    delete=False,
-                    dir=directory if os.path.isdir(directory) else None,
-                ) as temp_file:
+                with _converted_copy(filepath) as temp_file:
                     with open(
                         filepath, "r", encoding=encoding, errors="replace"
                     ) as original_file:
@@ -338,6 +348,7 @@ def remove_non_utf8(text: str) -> str:
 def process_documents(documents: List[Document]) -> str:
     processed_text = ""
     last_page: Optional[int] = None
+    last_part = None
     doc_basename = ""
 
     for doc in documents:
@@ -349,11 +360,24 @@ def process_documents(documents: List[Document]) -> str:
 
     for doc in documents:
         current_page = doc.metadata.get("page")
-        if current_page and current_page != last_page:
-            processed_text += f"\n# PAGE {doc.metadata['page']}\n\n"
+        # Stored chunks number pages from 0 (see _prepare_documents_sync);
+        # the header shows them from 1, as a reader counts.
+        if (
+            isinstance(current_page, int)
+            and not isinstance(current_page, bool)
+            and current_page != last_page
+        ):
+            processed_text += f"\n# PAGE {current_page + 1}\n\n"
             last_page = current_page
 
-        new_content = doc.page_content
+        # The line /embed puts before a container attachment's chunks is for
+        # search; the full text reads without it (and its overlap then matches).
+        new_content = strip_chunk_context_line(doc.page_content, doc.metadata)
+        # A container's parts (its envelope, each attachment) start on their own.
+        part = (doc.metadata.get("part"), doc.metadata.get("attachment"))
+        if last_part is not None and part != last_part:
+            processed_text = processed_text.rstrip("\n") + "\n\n"
+        last_part = part
         if processed_text.endswith(new_content[:CHUNK_OVERLAP]):
             processed_text += new_content[CHUNK_OVERLAP:]
         else:
@@ -436,6 +460,10 @@ def _ocr_outage(exc: BaseException) -> Optional[str]:
         return "timed out"
     if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)):
         return "could not be reached"
+    if isinstance(exc, httpx.ProxyError):
+        # A proxy failing the connection (e.g. 503 on CONNECT) is usually
+        # passing; a 503 lets the caller retry.
+        return "could not be reached through the proxy"
     if type(exc).__name__ == "NoResponseError":  # mistralai: no response at all
         return "sent no response"
     return None
@@ -447,12 +475,31 @@ def _ocr_misconfiguration(exc: BaseException) -> Optional[str]:
     import httpx
 
     status_code = getattr(exc, "status_code", None)
-    if isinstance(status_code, int) and status_code in _OCR_REFUSED_STATUSES:
-        return f"Mistral OCR refused the API key (HTTP {status_code}); check MISTRAL_API_KEY"
+    if isinstance(status_code, int):
+        if status_code in _OCR_REFUSED_STATUSES:
+            return f"Mistral OCR refused the API key (HTTP {status_code}); check MISTRAL_API_KEY"
+        if status_code in (404, 405):
+            return f"Mistral OCR was not found (HTTP {status_code}); check MISTRAL_SERVER_URL"
+        if status_code == 407:
+            return "the proxy in front of Mistral OCR requires authentication (HTTP 407)"
+        if status_code < 400:
+            # A success status without an OCR response: a captive portal or a
+            # wrong MISTRAL_SERVER_URL answering instead of Mistral.
+            return (
+                f"Mistral OCR answered something that is not an OCR response "
+                f"(HTTP {status_code}); check MISTRAL_SERVER_URL and any proxy"
+            )
     if isinstance(
-        exc, (httpx.ProxyError, httpx.UnsupportedProtocol, httpx.LocalProtocolError)
+        exc,
+        (
+            httpx.UnsupportedProtocol,
+            httpx.LocalProtocolError,
+            httpx.TooManyRedirects,
+            httpx.DecodingError,
+            httpx.InvalidURL,
+        ),
     ):
-        return f"Mistral OCR cannot be called with these settings: {exc}"
+        return f"Mistral OCR cannot be called with these settings ({type(exc).__name__}); check MISTRAL_SERVER_URL and any proxy"
     return None
 
 

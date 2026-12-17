@@ -100,6 +100,7 @@ from app.utils.document_loader import (
 )
 from app.utils.health import is_health_ok
 from app.utils.errors import ReaderUnavailable
+from app.utils.containers import chunk_context_line
 
 router = APIRouter()
 
@@ -1007,23 +1008,6 @@ def generate_digest(page_content: str) -> str:
     return hashlib.md5(page_content.encode("utf-8", "ignore")).hexdigest()
 
 
-def _chunk_context_line(metadata: dict, page) -> Optional[str]:
-    """The line put before each chunk of a file read out of a container.
-
-    LibreChat's file search shows the model only the container's file name
-    and the chunk text, so a chunk of an attached PDF would not say which
-    message it came with; this line says it, and the embedding knows it too.
-    Only for attachment chunks, and only on /embed (never on /text).
-    """
-    if metadata.get("part") != "attachment" or not metadata.get("container_context"):
-        return None
-    where = f"příloha {metadata.get('attachment') or ''}".rstrip()
-    page_number = _page_number(page)
-    if page_number is not None:
-        where += f", s. {page_number}"
-    return f"[{metadata['container_context']} · {where}]"
-
-
 def _prepare_documents_sync(
     data: Iterable[Document],
     file_id: str,
@@ -1050,7 +1034,7 @@ def _prepare_documents_sync(
         page = (doc.metadata or {}).get("page")
         if _page_number(page) is not None:
             doc.metadata["page"] = page - 1
-        context = _chunk_context_line(doc.metadata or {}, page)
+        context = chunk_context_line(doc.metadata or {}, page)
         if context:
             doc.page_content = f"{context}\n{doc.page_content}"
 
