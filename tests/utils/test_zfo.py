@@ -294,9 +294,9 @@ def test_attachments_past_the_count_limit_are_listed_not_read(tmp_path, monkeypa
         "b.txt", b"second", "text/plain"
     )
     docs = load(tmp_path, zfo(message_xml(files)))
-    assert (
-        "  2. b.txt (nepřečteno: překročen limit počtu příloh)" in docs[0].page_content
-    )
+    text = docs[0].page_content
+    assert "  1. a.txt" in text and "b.txt" not in text
+    assert "  … další přílohy: 1 (nepřečteno: překročen limit počtu příloh)" in text
     assert [d.metadata.get("attachment") for d in docs] == [None, "a.txt"]
 
 

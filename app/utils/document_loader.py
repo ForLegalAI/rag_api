@@ -186,8 +186,15 @@ def get_loader(
             # to avoid holding the entire file in memory as a single string
             temp_file = None
             try:
+                # Next to the original, so a converted copy stays in the same
+                # (private) directory and is never left in the shared temp dir.
+                directory = os.path.dirname(filepath)
                 with tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", suffix=".csv", delete=False
+                    mode="w",
+                    encoding="utf-8",
+                    suffix=".csv",
+                    delete=False,
+                    dir=directory if os.path.isdir(directory) else None,
                 ) as temp_file:
                     with open(
                         filepath, "r", encoding=encoding, errors="replace"
@@ -407,6 +414,9 @@ def _ocr_retries():
 
 # HTTP statuses that say the OCR service, not the file, is the problem.
 _OCR_OUTAGE_STATUSES = frozenset({408, 425, 429})
+# HTTP statuses that say this service's OCR key is wrong (invalid, revoked,
+# not allowed): a setting to fix, not something a retry mends.
+_OCR_REFUSED_STATUSES = frozenset({401, 403})
 
 
 def _ocr_outage(exc: BaseException) -> Optional[str]:
@@ -424,10 +434,25 @@ def _ocr_outage(exc: BaseException) -> Optional[str]:
         return f"answered HTTP {status_code}"
     if isinstance(exc, httpx.TimeoutException):
         return "timed out"
-    if isinstance(exc, httpx.TransportError):
+    if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError)):
         return "could not be reached"
     if type(exc).__name__ == "NoResponseError":  # mistralai: no response at all
         return "sent no response"
+    return None
+
+
+def _ocr_misconfiguration(exc: BaseException) -> Optional[str]:
+    """Why an OCR call failed, when this service's settings are at fault: the
+    key refused, a proxy or URL that cannot work. None for anything else."""
+    import httpx
+
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and status_code in _OCR_REFUSED_STATUSES:
+        return f"Mistral OCR refused the API key (HTTP {status_code}); check MISTRAL_API_KEY"
+    if isinstance(
+        exc, (httpx.ProxyError, httpx.UnsupportedProtocol, httpx.LocalProtocolError)
+    ):
+        return f"Mistral OCR cannot be called with these settings: {exc}"
     return None
 
 
@@ -450,9 +475,12 @@ def _ocr_pages(client, document_payload: dict, include_image_base64: bool = Fals
         )
     except Exception as e:
         cause = _ocr_outage(e)
-        if cause is None:
-            raise
-        raise ReaderUnavailable(f"Mistral OCR {cause}") from e
+        if cause is not None:
+            raise ReaderUnavailable(f"Mistral OCR {cause}") from e
+        fault = _ocr_misconfiguration(e)
+        if fault is not None:
+            raise ReaderMisconfigured(fault) from e
+        raise
     pages = _field(ocr_response, "pages")
     return list(pages) if pages else []
 
@@ -1318,7 +1346,7 @@ class OutlookMsgLoader:
         try:
             from oxmsg import Message
         except Exception as e:
-            raise RuntimeError(
+            raise ReaderMisconfigured(
                 "python-oxmsg is required to extract .msg files. "
                 "Please install 'python-oxmsg'."
             ) from e

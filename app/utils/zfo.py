@@ -40,6 +40,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from langchain_core.documents import Document
 
+from app.utils import containers
 from app.utils.containers import (
     EMPTY,
     NESTED,
@@ -120,17 +121,48 @@ class DataBoxMessage:
     status: Optional[int] = None
     events: List[Tuple[Optional[str], str]] = field(default_factory=list)
     attachments: List[ContainedFile] = field(default_factory=list)
+    # Attached files past CONTAINER_MAX_ATTACHMENTS: counted, never decoded.
+    omitted: int = 0
 
 
-def read_message(data: bytes) -> DataBoxMessage:
-    """The message in a ``.zfo`` file (or its plain XML)."""
+def read_message(
+    data: bytes,
+    *,
+    max_files: Optional[int] = None,
+    max_total_bytes: Optional[int] = None,
+) -> DataBoxMessage:
+    """The message in a ``.zfo`` file (or its plain XML).
+
+    At most ``max_files`` attached files are taken (main first); the rest are
+    only counted. Attachments are decoded only while their total stays within
+    ``max_total_bytes``; the others are kept by name, marked as over the limit.
+    Both default to the CONTAINER_MAX_* settings; ``0`` means no limit.
+    """
+    if max_files is None:
+        max_files = containers.CONTAINER_MAX_ATTACHMENTS
+    if max_total_bytes is None:
+        max_total_bytes = containers.CONTAINER_MAX_TOTAL_BYTES
     xml = _xml_of(data)
-    if b"<!DOCTYPE" in xml or b"<!ENTITY" in xml:
+    # ISDS writes UTF-8. Decoding it here, and handing the parser text (which
+    # it reads as UTF-8 whatever the declaration says), means the check below
+    # sees exactly what the parser will: UTF-16 or another encoding cannot
+    # hide a DOCTYPE from it.
+    try:
+        text = xml.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = None
+    # NUL is valid UTF-8 but never in XML; UTF-16 and UTF-32 without a byte
+    # order mark decode "successfully" with one after every ASCII character.
+    if text is None or "\x00" in text:
+        raise NotADataBoxMessage(
+            "This .zfo file is not a data-box message (its XML is not UTF-8)."
+        )
+    if "<!DOCTYPE" in text or "<!ENTITY" in text:
         # A data-box message never has one; refused so no entity can be
         # expanded or fetched.
         raise NotADataBoxMessage("This .zfo file is not a data-box message.")
     try:
-        root = ET.fromstring(xml)
+        root = ET.fromstring(text)
     except ET.ParseError:
         raise NotADataBoxMessage(
             "This .zfo file is damaged: its message cannot be read."
@@ -168,15 +200,31 @@ def read_message(data: bytes) -> DataBoxMessage:
                 )
             )
     files = [el for el in container.iter() if _local(el.tag) == "dmFile"]
+    # The main document first, as data-box clients list them; the limit keeps
+    # the first ones, so the main document is always among them.
+    files.sort(key=lambda el: not _is_main(el))
+    if max_files > 0 and len(files) > max_files:
+        message.omitted = len(files) - max_files
+        files = files[:max_files]
     taken: set = set()
+    counters: dict = {}  # lower-case name -> last number tried for it
+    budget = [max_total_bytes if max_total_bytes > 0 else None]
     for position, element in enumerate(files, start=1):
-        attachment = _attachment(element, position)
-        # Two files of one name would be one name in every citation.
-        name, n = attachment.name, 1
-        while name.lower() in taken:
-            n += 1
+        attachment = _attachment(element, position, budget)
+        # Two files of one name would be one name in every citation. Each
+        # name's counter carries on from where it stopped, so many files of
+        # one name cost linear time, not quadratic.
+        name = attachment.name
+        key = name.lower()
+        if key in taken:
             path = PurePosixPath(attachment.name)
-            name = f"{path.stem} ({n}){path.suffix}"
+            n = counters.get(key, 1)
+            while True:
+                n += 1
+                name = f"{path.stem} ({n}){path.suffix}"
+                if name.lower() not in taken:
+                    break
+            counters[key] = n
         taken.add(name.lower())
         if name != attachment.name:
             attachment = ContainedFile(
@@ -184,10 +232,9 @@ def read_message(data: bytes) -> DataBoxMessage:
                 media_type=attachment.media_type,
                 data=attachment.data,
                 main=attachment.main,
+                skipped=attachment.skipped,
             )
         message.attachments.append(attachment)
-    # The main document first, as data-box clients list them.
-    message.attachments.sort(key=lambda a: not a.main)
     return message
 
 
@@ -274,16 +321,29 @@ def _title(message: DataBoxMessage) -> str:
     return title[:200].strip()
 
 
+def _short(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 def _context(message: DataBoxMessage) -> str:
-    """'Datová zpráva: Rozsudek · Krajský soud v Praze · doručeno 14. 3. 2026'."""
+    """'Datová zpráva: Rozsudek · Krajský soud v Praze · doručeno 14. 3. 2026'.
+
+    Put before every attachment chunk, so it is kept short whatever the
+    envelope holds. The date is the acceptance ("doručeno"), from which
+    deadlines run; without one, the delivery to the box ("dodáno").
+    """
     env = message.envelope
     kind = "Doručenka" if message.receipt else "Datová zpráva"
-    parts = [f"{kind}: {env.get('dmAnnotation') or env.get('dmID') or 'bez předmětu'}"]
+    subject = env.get("dmAnnotation") or env.get("dmID") or "bez předmětu"
+    parts = [f"{kind}: {_short(subject, 100)}"]
     if env.get("dmSender"):
-        parts.append(env["dmSender"])
-    moment = _parse_time(message.accepted or message.delivered)
-    if moment is not None:
-        parts.append(f"doručeno {moment.day}. {moment.month}. {moment.year}")
+        parts.append(_short(env["dmSender"], 80))
+    accepted = _parse_time(message.accepted)
+    delivered = _parse_time(message.delivered)
+    if accepted is not None:
+        parts.append(f"doručeno {accepted.day}. {accepted.month}. {accepted.year}")
+    elif delivered is not None:
+        parts.append(f"dodáno {delivered.day}. {delivered.month}. {delivered.year}")
     return " · ".join(parts)
 
 
@@ -320,7 +380,7 @@ def _envelope_markdown(message: DataBoxMessage, results: List[ContainedResult]) 
         item("Do vlastních rukou", "ano")
     item("Zmocnění", _legal_title(env))
     item("ID zprávy", env.get("dmID"))
-    if results:
+    if results or message.omitted:
         lines.append("- Přílohy:")
         for position, result in enumerate(results, start=1):
             notes = ["hlavní písemnost"] if result.file.main else []
@@ -331,6 +391,11 @@ def _envelope_markdown(message: DataBoxMessage, results: List[ContainedResult]) 
                 notes.append(f"nepřečteno: {problem}")
             suffix = f" ({'; '.join(notes)})" if notes else ""
             lines.append(f"  {position}. {result.file.name}{suffix}")
+        if message.omitted:
+            lines.append(
+                f"  … další přílohy: {message.omitted} "
+                f"(nepřečteno: {_NOT_READ[TOO_MANY]})"
+            )
     elif not message.receipt:
         lines.append("- Přílohy: žádné")
     if message.events:
@@ -417,15 +482,28 @@ def _envelope(root: ET.Element) -> Tuple[Optional[ET.Element], Optional[ET.Eleme
     return None, None
 
 
-def _attachment(element: ET.Element, position: int) -> ContainedFile:
+def _is_main(element: ET.Element) -> bool:
+    return (element.get("dmFileMetaType") or "").strip().lower() == "main"
+
+
+def _attachment(
+    element: ET.Element, position: int, budget: List[Optional[int]]
+) -> ContainedFile:
+    """One attached file. ``budget[0]`` is how many more decoded bytes may be
+    taken (None: no limit); a file that would go past it is not decoded."""
     media_type = (element.get("dmMimeType") or "").strip().lower() or None
-    main = (element.get("dmFileMetaType") or "").strip().lower() == "main"
+    main = _is_main(element)
     name = _file_name(element.get("dmFileDescr"), media_type, position)
     data = b""
+    skipped = None
     for child in element:
         local = _local(child.tag)
         if local == "dmEncodedContent":
             raw = re.sub(rb"\s+", b"", (child.text or "").encode("ascii", "ignore"))
+            size = len(raw) * 3 // 4 - raw[-2:].count(b"=")
+            if budget[0] is not None and size > budget[0]:
+                skipped = TOO_LARGE
+                continue
             try:
                 data = base64.b64decode(raw, validate=True)
             except (binascii.Error, ValueError):
@@ -433,27 +511,45 @@ def _attachment(element: ET.Element, position: int) -> ContainedFile:
                     f"This .zfo file is damaged: its attachment {name!r} cannot be decoded."
                 ) from None
         elif local == "dmXMLContent":
-            data = b"".join(ET.tostring(part, encoding="utf-8") for part in child)
             if not PurePosixPath(name).suffix:
                 name += ".xml"
-    return ContainedFile(name=name, media_type=media_type, data=data, main=main)
+            data = b"".join(ET.tostring(part, encoding="utf-8") for part in child)
+            if budget[0] is not None and len(data) > budget[0]:
+                data, skipped = b"", TOO_LARGE
+    if budget[0] is not None:
+        budget[0] -= len(data)
+    return ContainedFile(
+        name=name, media_type=media_type, data=data, main=main, skipped=skipped
+    )
+
+
+_MAX_NAME = 200
 
 
 def _file_name(
     described: Optional[str], media_type: Optional[str], position: int
 ) -> str:
     """The attached file's name, without any path, and with an extension
-    where its type gives one."""
+    where its type gives one; cut to 200 characters, keeping the extension."""
     name = _clean(described)
     name = PureWindowsPath(PurePosixPath(name).name).name.strip(". ")
     if not name:
         name = f"priloha-{position}"
     if not PurePosixPath(name).suffix and media_type in _EXTENSION_FOR:
         name += _EXTENSION_FOR[media_type]
-    return name[:200]
+    if len(name) > _MAX_NAME:
+        suffix = PurePosixPath(name).suffix
+        if len(suffix) > 20:
+            suffix = ""
+        name = name[: _MAX_NAME - len(suffix)].rstrip(". ") + suffix
+    return name
 
 
 # --- CMS -----------------------------------------------------------------------
+# No real message nests deeper than a dozen elements on the way to its content.
+_MAX_DEPTH = 64
+
+
 def _xml_of(data: bytes) -> bytes:
     """The XML inside a ``.zfo``: the content of its CMS SignedData, or the
     file itself when it is plain XML."""
@@ -463,9 +559,8 @@ def _xml_of(data: bytes) -> bytes:
     if data[:1] != b"\x30":
         raise NotADataBoxMessage("This .zfo file is not a data-box message.")
     try:
-        content = _signed_content(data)
+        content = _Ber(data).signed_content()
     except (IndexError, ValueError, RecursionError):
-        # RecursionError: nesting no real message has, built to exhaust the stack.
         content = None
     if content is None:
         raise NotADataBoxMessage(
@@ -474,86 +569,104 @@ def _xml_of(data: bytes) -> bytes:
     return content
 
 
-def _signed_content(data: bytes) -> Optional[bytes]:
-    # ContentInfo ::= SEQUENCE { contentType OID, content [0] EXPLICIT ... }
-    content_info = _children(data, *_value(data, 0))
-    if len(content_info) < 2 or content_info[0][0] != 0x06:
-        return None
-    if data[content_info[0][1] : content_info[0][2]] != _SIGNED_DATA:
-        return None
-    if content_info[1][0] != 0xA0:
-        return None
-    explicit = _children(data, content_info[1][1], content_info[1][2])
-    if not explicit or explicit[0][0] != 0x30:
-        return None
-    # SignedData ::= SEQUENCE { version, digestAlgorithms SET, encapContentInfo, ... }
-    signed = _children(data, explicit[0][1], explicit[0][2])
-    if len(signed) < 3 or signed[2][0] != 0x30:
-        return None
-    # EncapsulatedContentInfo ::= SEQUENCE { eContentType OID, eContent [0] EXPLICIT OCTET STRING }
-    encap = _children(data, signed[2][1], signed[2][2])
-    if len(encap) < 2 or encap[1][0] != 0xA0:
-        return None  # detached: the content is not in the file
-    inner = _children(data, encap[1][1], encap[1][2])
-    if not inner:
-        return None
-    return _octets(data, *inner[0])
+class _Ber:
+    """Just enough of a DER/BER reader to reach the signed content.
 
-
-def _octets(data: bytes, tag: int, start: int, end: int) -> bytes:
-    """An OCTET STRING's bytes, joined when BER split it into pieces."""
-    if tag == 0x04:
-        return data[start:end]
-    if tag == 0x24:
-        return b"".join(_octets(data, *part) for part in _children(data, start, end))
-    raise ValueError("not an OCTET STRING")
-
-
-def _value(data: bytes, pos: int) -> Tuple[int, int]:
-    """Where the value of the element at ``pos`` starts and ends."""
-    _tag, start, end, _next = _element(data, pos)
-    return start, end
-
-
-def _children(data: bytes, start: int, end: int) -> List[Tuple[int, int, int]]:
-    """(tag, value start, value end) of each element between start and end."""
-    found = []
-    pos = start
-    while pos < end:
-        if data[pos] == 0 and data[pos + 1] == 0:  # end of an indefinite length
-            break
-        tag, value_start, value_end, pos = _element(data, pos)
-        found.append((tag, value_start, value_end))
-    if pos > end:
-        raise ValueError("element runs past its parent")
-    return found
-
-
-def _element(data: bytes, pos: int) -> Tuple[int, int, int, int]:
-    """(tag, value start, value end, next element) of the element at ``pos``.
-
-    Only low tag numbers, which is all CMS uses up to the content. BER's
-    indefinite length is found by walking the children to their end mark.
+    Each element is measured once (``_seen``): an indefinite length is found
+    by walking the children, and without the memo every ancestor would walk
+    the same subtree again. Nesting past :data:`_MAX_DEPTH` is refused.
     """
-    tag = data[pos]
-    if tag & 0x1F == 0x1F:
-        raise ValueError("high tag numbers are not used here")
-    length = data[pos + 1]
-    pos += 2
-    if length == 0x80:
-        if not tag & 0x20:
-            raise ValueError("indefinite length on a primitive element")
-        start = pos
-        while not (data[pos] == 0 and data[pos + 1] == 0):
-            _tag, _s, _e, pos = _element(data, pos)
-        return tag, start, pos, pos + 2
-    if length & 0x80:
-        size = length & 0x7F
-        if size == 0 or size > 4:
-            raise ValueError("unsupported length")
-        length = int.from_bytes(data[pos : pos + size], "big")
-        pos += size
-    end = pos + length
-    if end > len(data):
-        raise ValueError("element runs past the end")
-    return tag, pos, end, end
+
+    def __init__(self, data: bytes):
+        self.data = data
+        self._seen: dict = {}
+
+    def signed_content(self) -> Optional[bytes]:
+        # ContentInfo ::= SEQUENCE { contentType OID, content [0] EXPLICIT ... }
+        _tag, start, end, _next = self.element(0, 0)
+        content_info = self.children(start, end, 1)
+        if len(content_info) < 2 or content_info[0][0] != 0x06:
+            return None
+        if self.data[content_info[0][1] : content_info[0][2]] != _SIGNED_DATA:
+            return None
+        if content_info[1][0] != 0xA0:
+            return None
+        explicit = self.children(content_info[1][1], content_info[1][2], 2)
+        if not explicit or explicit[0][0] != 0x30:
+            return None
+        # SignedData ::= SEQUENCE { version, digestAlgorithms SET, encapContentInfo, ... }
+        signed = self.children(explicit[0][1], explicit[0][2], 3)
+        if len(signed) < 3 or signed[2][0] != 0x30:
+            return None
+        # EncapsulatedContentInfo ::= SEQUENCE { eContentType OID, eContent [0] EXPLICIT OCTET STRING }
+        encap = self.children(signed[2][1], signed[2][2], 4)
+        if len(encap) < 2 or encap[1][0] != 0xA0:
+            return None  # detached: the content is not in the file
+        inner = self.children(encap[1][1], encap[1][2], 5)
+        if not inner:
+            return None
+        pieces: List[bytes] = []
+        self.octets(*inner[0], 6, pieces)
+        return b"".join(pieces)
+
+    def octets(self, tag: int, start: int, end: int, depth: int, out: list) -> None:
+        """An OCTET STRING's bytes, collected when BER split it into pieces."""
+        if tag == 0x04:
+            out.append(self.data[start:end])
+        elif tag == 0x24:
+            for part in self.children(start, end, depth + 1):
+                self.octets(*part, depth + 1, out)
+        else:
+            raise ValueError("not an OCTET STRING")
+
+    def children(self, start: int, end: int, depth: int) -> List[Tuple[int, int, int]]:
+        """(tag, value start, value end) of each element between start and end."""
+        data = self.data
+        found = []
+        pos = start
+        while pos < end:
+            if data[pos] == 0 and data[pos + 1] == 0:  # end of an indefinite length
+                break
+            tag, value_start, value_end, pos = self.element(pos, depth)
+            found.append((tag, value_start, value_end))
+        if pos > end:
+            raise ValueError("element runs past its parent")
+        return found
+
+    def element(self, pos: int, depth: int) -> Tuple[int, int, int, int]:
+        """(tag, value start, value end, next element) of the element at ``pos``.
+
+        Only low tag numbers, which is all CMS uses up to the content.
+        """
+        seen = self._seen.get(pos)
+        if seen is not None:
+            return seen
+        if depth > _MAX_DEPTH:
+            raise ValueError("nested deeper than any message")
+        data = self.data
+        origin = pos
+        tag = data[pos]
+        if tag & 0x1F == 0x1F:
+            raise ValueError("high tag numbers are not used here")
+        length = data[pos + 1]
+        pos += 2
+        if length == 0x80:
+            if not tag & 0x20:
+                raise ValueError("indefinite length on a primitive element")
+            start = pos
+            while not (data[pos] == 0 and data[pos + 1] == 0):
+                _tag, _s, _e, pos = self.element(pos, depth + 1)
+            result = (tag, start, pos, pos + 2)
+        else:
+            if length & 0x80:
+                size = length & 0x7F
+                if size == 0 or size > 4:
+                    raise ValueError("unsupported length")
+                length = int.from_bytes(data[pos : pos + size], "big")
+                pos += size
+            end = pos + length
+            if end > len(data):
+                raise ValueError("element runs past the end")
+            result = (tag, pos, end, end)
+        self._seen[origin] = result
+        return result

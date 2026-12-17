@@ -56,6 +56,9 @@ class ContainedFile:
     media_type: Optional[str]
     data: bytes
     main: bool = False
+    # Set by the container when it did not take the file (TOO_LARGE, ...);
+    # the file is then listed as not read with this reason.
+    skipped: Optional[str] = None
 
 
 @dataclass
@@ -86,12 +89,24 @@ def _is_fatal(exc: BaseException) -> bool:
     return "No pandoc was found" in str(exc)
 
 
-def _reason(exc: BaseException) -> str:
-    text = _WHITESPACE.sub(" ", str(exc)).strip() or type(exc).__name__
+def _reason(exc: BaseException, name: str, paths: Sequence[str]) -> str:
+    """The loader's message, fit for the envelope: one line, short, and with
+    no temporary path in it (those are replaced by the attachment's name)."""
+    text = str(exc)
+    for path in sorted(paths, key=len, reverse=True):
+        if path:
+            text = re.sub(re.escape(path) + r"[^\s'\":,;()\[\]]*", name, text)
+    text = _WHITESPACE.sub(" ", text).strip() or type(exc).__name__
     return text if len(text) <= 300 else text[:299] + "…"
 
 
+# Byte-order marks of text in UTF-16 / UTF-32 (NUL bytes there are text).
+_TEXT_BOMS = (b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")
+
+
 def _looks_binary(data: bytes) -> bool:
+    if data.startswith(_TEXT_BOMS):
+        return False
     return b"\x00" in data[:8192]
 
 
@@ -125,6 +140,9 @@ def read_contained_files(
         for contained in files:
             result = ContainedResult(file=contained)
             results.append(result)
+            if contained.skipped:
+                result.problem = contained.skipped
+                continue
             if not contained.data:
                 result.problem = EMPTY
                 continue
@@ -184,15 +202,21 @@ def _read_one(
             if _is_fatal(exc):
                 raise
             result.problem = UNREADABLE
-            result.detail = _reason(exc)
+            result.detail = _reason(
+                exc, contained.name, (workdir, path, tempfile.gettempdir())
+            )
             return
         for document in documents:
             # Loaders may record the file's path under other keys too
             # (file_directory, filename, ...); none of it may leave here.
+            temp_name = os.path.basename(path)
             metadata = {
                 key: value
                 for key, value in (document.metadata or {}).items()
-                if not (isinstance(value, str) and workdir in value)
+                if not (
+                    isinstance(value, str) and (workdir in value or temp_name in value)
+                )
+                and key != "last_modified"  # the temp file's, not the attachment's
             }
             metadata["source"] = source  # never the temporary path
             metadata["attachment"] = contained.name
