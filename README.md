@@ -10,6 +10,10 @@
 > - **`.rtf` support** added.
 > - **JSON Lines** (`.jsonl`, `.ndjson`) load as text, and `.msg` is also recognized by the `application/x-msg` alias some Windows clients send.
 > - **Legacy `.doc` is rejected** with a clear error asking the user to convert to `.docx` (the old binary format could not be loaded reliably).
+> - **Czech data-box messages (`.zfo`)** are read: the envelope (sender, recipient, reference numbers, delivery and acceptance times) written in Czech, then each attached file read as if uploaded on its own. See [Data-box messages](#data-box-messages-zfo).
+> - **`/text` can return pages** (`pages=true`), and an OCR outage is answered with **HTTP 503** instead of 400. See [Text extraction](#text-extraction-text).
+> - **Stored chunks number pages from 0** (`metadata.page`), as LibreChat's file search expects.
+> - **ASiC containers (`.asice`, `.asics`, `.sce`, `.scs`) are refused for now** with a clear "not supported yet" error. They are ZIP archives, and reading one safely needs its own limits (entry count, compression ratio, never extracting under an entry's own name), which are not built yet.
 >
 > **Prebuilt image:** [`georgx22/rag_api_lite`](https://hub.docker.com/r/georgx22/rag_api_lite) on Docker Hub — the lite build (no local embedding stack; uses remote embeddings + remote Mistral OCR).
 
@@ -26,6 +30,31 @@ The API will evolve over time to employ different querying/re-ranking methods, e
 - **Document Management**: Methods for adding, retrieving, and deleting documents.
 - **Vector Store**: Utilizes Langchain's vector store for efficient document retrieval.
 - **Asynchronous Support**: Offers async operations for enhanced performance.
+
+## Text extraction (`/text`)
+
+`POST /text` (multipart: `file_id`, `file`, optional `entity_id`) returns `{text, file_id, filename, known_type}`, unchanged for existing callers. Two additions are opt-in or appear only where they apply:
+
+- **`pages=true`** (form field) adds `pages`: one `{"page": int | null, "file": str | null, "text": str}` entry per loaded part, in order. `page` is the 1-based page number where the format has pages (PDFs and images through OCR) and `null` otherwise (plain text, an e-mail body, a data-box envelope). `file` is the attached file's name for a part read out of a container (a `.zfo`'s attachments), `null` for anything else. With `pages=true` the response also carries `title` (`null` unless the loader knows one).
+- **`title`** is also returned without `pages=true`, but only when a loader knows one: today only `.zfo`, as `YYYY-MM-DD <subject>` (`Doručenka: <subject>` for a delivery receipt).
+
+**Errors.** A file that cannot be read (unsupported, damaged, encrypted) is answered with **400**, as before. A failure that is the service's, not the file's, is answered with **503**, on `/text` and on the embedding routes (`/embed`, `/embed-upload`, `/local/embed`): Mistral OCR answering 408, 425, 429 or 5xx after the SDK's retries, timing out, or being unreachable. The detail names the cause (e.g. `File reading is temporarily unavailable: Mistral OCR answered HTTP 503. Please try again later.`); the same request can be retried later. A missing `MISTRAL_API_KEY` or pandoc stays a 400.
+
+**Page numbers in stored chunks.** Loaders number pages from 1; chunks stored by the embedding routes carry `metadata.page` numbered from **0**, as LangChain's `PyPDFLoader` does and LibreChat's file search assumes (it shows `page + 1`). `/text` pages stay 1-based. Files embedded before this change keep their 1-based pages (shown one page too high in LibreChat) until they are embedded again.
+
+## Data-box messages (`.zfo`)
+
+A `.zfo` (or a file sent as `application/vnd.software602.filler.form-xml-zip`) exported from a Czech data box (ISDS) is read as:
+
+1. **The envelope**, in Czech: `# Datová zpráva: <subject>` (`# Doručenka: …` for a delivery receipt), then subject, sender and recipient with their data-box IDs, to whose hands, both sides' reference numbers (Č. j., Sp. zn.), when the message was delivered to the box and when it was accepted (`Doručeno: 14. 3. 2026 10:02 (2026-03-14), fikcí` / `, přihlášením`, in Prague time), status, personal delivery, legal authorization, message ID, the list of attachments (each noted if it was not read, and why), and for a receipt its events.
+2. **Each attached file**, main document first, read by the loader a standalone upload of it would get (PDFs and scans through Mistral OCR, `.docx` through pandoc on `/text`, …). The first part of each starts with `## Příloha N: <name>`; pages keep the attachment's own page numbers.
+
+Each part's metadata has `source` (the `.zfo`'s file name), `part` (`envelope` or `attachment`) and, for attachments, `attachment` (the file's name) and `page`. On the embedding routes every chunk of an attachment starts with one line giving its message, e.g. `[Datová zpráva: Rozsudek · Krajský soud v Praze · doručeno 14. 3. 2026 · příloha rozsudek.pdf, s. 2]`, because LibreChat's file search shows the model only the `.zfo`'s file name and the chunk text. `/text` never carries that line.
+
+- **Attachments that cannot be read** (unsupported format, legacy `.doc`, an encrypted or damaged file, binary data of an unknown type, empty) are listed in the envelope as not read, with the reason, and reading continues. A message inside the message is listed but not opened. An OCR outage or a configuration fault (no OCR key, no pandoc) fails the whole request (503 or 400), since no attachment could be read correctly until it is fixed.
+- **Limits:** `CONTAINER_MAX_ATTACHMENTS` (default `100`) attached files read per message, and `CONTAINER_MAX_TOTAL_BYTES` (default `104857600`, 100 MiB) of decoded attachments in all; files past either limit are listed as not read. `0` disables a limit.
+- **Safety:** attached files are written to a private temporary directory under random names (never a name taken from the message) and removed once read. The CMS structure is walked without a library, only as far as the signed content (DER or BER). XML with a DOCTYPE is refused, so no entity is expanded or fetched.
+- **The signature is not verified.** The file is trusted as any upload is; verifying it would need the ISDS certificate chain and timestamp.
 
 ## Retrieval scope
 
@@ -216,6 +245,8 @@ The following environment variables are required to run the application:
     - Note: LibreChat's own `mistral_ocr` strategy uploads through the Files API, so on an EU-only deployment route PDFs and images to this service's `/text` endpoint instead.
     - For EU embeddings as well, point `RAG_OPENAI_BASEURL` at an EU OpenAI-compatible endpoint (e.g. `https://eu.openrouter.ai/api/v1`) with a non-OpenAI model such as `mistralai/mistral-embed-2312` (1024 dimensions), and set `RAG_CHECK_EMBEDDING_CTX_LENGTH=False`: with the check on, inputs are sent as OpenAI tiktoken token IDs, which non-OpenAI models don't accept. Switching embedding models requires re-indexing existing files (see `EMBEDDINGS_DIMENSIONS`).
 - Standalone image uploads (`.png`, `.jpg/.jpeg`, `.gif`, `.bmp`, `.tif/.tiff`, `.webp`) — including multi-page TIFF — are run through **Mistral OCR**, yielding one result per page. Requires `MISTRAL_API_KEY` (same key used for PDF OCR). This is separate from PDF handling; images embedded inside PDFs are covered by `MISTRAL_OCR_EMBEDDED_IMAGES` below.
+- `CONTAINER_MAX_ATTACHMENTS`: (Optional) Max number of attached files read from one data-box message (`.zfo`); the rest are listed in the envelope as not read. `0` means no limit. Default value is `100`.
+- `CONTAINER_MAX_TOTAL_BYTES`: (Optional) Max total decoded size, in bytes, of the attached files read from one data-box message; files past it are listed as not read. `0` means no limit. Default value is `104857600` (100 MiB).
 - `IMAGE_OCR_MAX_PAGES`: (Optional) Max number of frames/pages of a single image upload (e.g. animated GIF or large multi-page TIFF) sent to OCR; frames beyond the cap are skipped with a warning. Default value is `100`.
 - `MISTRAL_OCR_EMBEDDED_IMAGES`: (Optional) Boolean. Mistral OCR returns only a placeholder (`![img-0.jpeg](img-0.jpeg)`) for a raster image embedded in a PDF page, such as a photo or scan of a page, and does not read the text inside it. When "True" (default), those images are extracted, OCR'd in a second Mistral call each, and the recognized text replaces the placeholder. **Each embedded image is billed as an extra OCR page**; set "False" to OCR only the PDF itself. If an image's OCR call fails, its placeholder is kept and the document still loads.
 - `MISTRAL_OCR_IMAGE_MIN_SIZE`: (Optional) Minimum image size in pixels for an embedded image to be extracted, so logos and icons are skipped. Default value is `100`.

@@ -99,6 +99,7 @@ from app.utils.document_loader import (
     cleanup_temp_encoding_file,
 )
 from app.utils.health import is_health_ok
+from app.utils.errors import ReaderUnavailable
 
 router = APIRouter()
 
@@ -376,6 +377,58 @@ def extract_text_from_documents(documents: List[Document], file_ext: str) -> str
 
     # Remove trailing newline
     return text_content.rstrip("\n")
+
+
+def _page_number(value) -> Optional[int]:
+    """A positive int page number, or None."""
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def pages_from_documents(documents: List[Document], file_ext: str) -> List[dict]:
+    """One ``{page, file, text}`` entry per loaded Document, in order.
+
+    ``page`` is 1-based as the loader gave it, or None when the part has no
+    page (an e-mail body, a data-box envelope); ``file`` names the attached
+    file a part comes from, None for anything that is not an attachment.
+    """
+    pages = []
+    for doc in documents or []:
+        metadata = doc.metadata or {}
+        text = doc.page_content or ""
+        if file_ext == "pdf":
+            text = clean_text(text)
+        pages.append(
+            {
+                "page": _page_number(metadata.get("page")),
+                "file": (
+                    metadata.get("attachment")
+                    if metadata.get("part") == "attachment"
+                    else None
+                ),
+                "text": text,
+            }
+        )
+    return pages
+
+
+def title_from_documents(documents: List[Document]) -> Optional[str]:
+    """The title a container loader gave its envelope, if any."""
+    if documents:
+        metadata = documents[0].metadata or {}
+        if metadata.get("part") == "envelope" and isinstance(metadata.get("title"), str):
+            return metadata["title"] or None
+    return None
+
+
+def _unavailable(exc: ReaderUnavailable, route: str) -> HTTPException:
+    """HTTP 503 for a failure that is the service's, not the file's."""
+    logger.warning("Reader unavailable | route=%s | cause=%s", route, exc)
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail=f"File reading is temporarily unavailable: {exc}. Please try again later.",
+    )
 
 
 async def cleanup_temp_file_async(file_path: str) -> None:
@@ -954,6 +1007,23 @@ def generate_digest(page_content: str) -> str:
     return hashlib.md5(page_content.encode("utf-8", "ignore")).hexdigest()
 
 
+def _chunk_context_line(metadata: dict, page) -> Optional[str]:
+    """The line put before each chunk of a file read out of a container.
+
+    LibreChat's file search shows the model only the container's file name
+    and the chunk text, so a chunk of an attached PDF would not say which
+    message it came with; this line says it, and the embedding knows it too.
+    Only for attachment chunks, and only on /embed (never on /text).
+    """
+    if metadata.get("part") != "attachment" or not metadata.get("container_context"):
+        return None
+    where = f"příloha {metadata.get('attachment') or ''}".rstrip()
+    page_number = _page_number(page)
+    if page_number is not None:
+        where += f", s. {page_number}"
+    return f"[{metadata['container_context']} · {where}]"
+
+
 def _prepare_documents_sync(
     data: Iterable[Document],
     file_id: str,
@@ -973,6 +1043,16 @@ def _prepare_documents_sync(
     if clean_content:
         for doc in documents:
             doc.page_content = clean_text(doc.page_content)
+
+    for doc in documents:
+        # Loaders number pages from 1; stored chunks number them from 0, as
+        # PyPDFLoader does and LibreChat's file search assumes (it shows page + 1).
+        page = (doc.metadata or {}).get("page")
+        if _page_number(page) is not None:
+            doc.metadata["page"] = page - 1
+        context = _chunk_context_line(doc.metadata or {}, page)
+        if context:
+            doc.page_content = f"{context}\n{doc.page_content}"
 
     # Preparing documents with page content and metadata for insertion.
     return [
@@ -1169,6 +1249,8 @@ async def embed_local_file(
             http_exc.detail,
         )
         raise http_exc
+    except ReaderUnavailable as e:
+        raise _unavailable(e, "local_embed")
     except Exception as e:
         logger.error(
             "Unhandled exception in embed_local_file | route=local_embed | user_id=%s | file_id=%s | filename=%s | error=%s | traceback=%s",
@@ -1290,6 +1372,8 @@ async def embed_file(
             http_exc.detail,
         )
         raise http_exc
+    except ReaderUnavailable as e:
+        raise _unavailable(e, "embed")
     except Exception as e:
         response_status = False
         response_message = f"Error during file processing: {str(e)}"
@@ -1438,6 +1522,8 @@ async def embed_file_upload(
             http_exc.detail,
         )
         raise http_exc
+    except ReaderUnavailable as e:
+        raise _unavailable(e, "embed_upload")
     except Exception as e:
         logger.error(
             "Error during file processing | route=embed_upload | user_id=%s | file_id=%s | filename=%s | error=%s | traceback=%s",
@@ -1523,10 +1609,17 @@ async def extract_text_from_file(
     file_id: str = Form(...),
     file: UploadFile = File(...),
     entity_id: str = Form(None),
+    pages: bool = Form(False),
 ):
     """
     Extract text content from an uploaded file without creating embeddings.
     Returns the raw text content for text parsing purposes.
+
+    With ``pages=true`` the response also carries ``pages``: one
+    ``{page, file, text}`` entry per loaded part, in order (``page`` 1-based
+    or null, ``file`` the attachment's name or null), and ``title`` (null
+    unless the loader knows one). Without it the response is unchanged,
+    except that ``title`` is added when a loader knows one.
     """
     user_id = get_user_id(request, entity_id)
     validated_temp_file_path = _make_unique_temp_path(user_id, file.filename)
@@ -1552,12 +1645,18 @@ async def extract_text_from_file(
         # Extract text content from loaded documents
         text_content = extract_text_from_documents(data, file_ext)
 
-        return {
+        response = {
             "text": text_content,
             "file_id": file_id,
             "filename": file.filename,
             "known_type": known_type,
         }
+        title = title_from_documents(data)
+        if pages or title is not None:
+            response["title"] = title
+        if pages:
+            response["pages"] = pages_from_documents(data, file_ext)
+        return response
 
     except HTTPException as http_exc:
         logger.error(
@@ -1566,6 +1665,8 @@ async def extract_text_from_file(
             http_exc.detail,
         )
         raise http_exc
+    except ReaderUnavailable as e:
+        raise _unavailable(e, "text")
     except Exception as e:
         logger.error(
             "Error during text extraction | File: %s | Error: %s | Traceback: %s",

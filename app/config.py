@@ -337,6 +337,14 @@ EMAIL_INCLUDE_HEADERS = (
 # the cap are skipped with a warning.
 IMAGE_OCR_MAX_PAGES = int(get_env_variable("IMAGE_OCR_MAX_PAGES", "100"))
 
+# Files that contain files (a Czech data-box message, .zfo): how many attached
+# files one upload may have read, and how many decoded bytes in all. Attachments
+# past either limit are listed as not read; the rest of the message still loads.
+CONTAINER_MAX_ATTACHMENTS = int(get_env_variable("CONTAINER_MAX_ATTACHMENTS", "100"))
+CONTAINER_MAX_TOTAL_BYTES = int(
+    get_env_variable("CONTAINER_MAX_TOTAL_BYTES", str(100 * 1024 * 1024))
+)
+
 env_value = get_env_variable("RAG_CHECK_EMBEDDING_CTX_LENGTH", "True").lower()
 RAG_CHECK_EMBEDDING_CTX_LENGTH = True if env_value == "true" else False
 

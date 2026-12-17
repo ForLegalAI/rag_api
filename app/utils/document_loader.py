@@ -14,6 +14,8 @@ import chardet
 
 from langchain_core.documents import Document
 
+from app.utils.errors import ReaderMisconfigured, ReaderUnavailable
+from app.utils.zfo import ZFO_EXTENSIONS, ZFO_MEDIA_TYPE, ZfoLoader
 from app.config import (
     known_source_ext,
     CHUNK_OVERLAP,
@@ -67,6 +69,14 @@ _BINARY_FILE_EXTENSIONS = (
         {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "msg", "eml", "rtf"}
     )
     | _IMAGE_EXTENSIONS
+    | ZFO_EXTENSIONS
+)
+
+# ASiC signature containers (ZIP). Not read yet: a ZIP needs its own safety
+# limits (entry count, compression ratio, never extracting by entry name).
+_ASIC_EXTENSIONS = frozenset({"asice", "asics", "sce", "scs"})
+_ASIC_CONTENT_TYPES = frozenset(
+    {"application/vnd.etsi.asic-e+zip", "application/vnd.etsi.asic-s+zip"}
 )
 
 # .msg content types: the registered one, plus the alias some Windows clients
@@ -154,7 +164,18 @@ def get_loader(
 
     # File Content Type reference:
     # ref.: https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/MIME_types/Common_types
-    if file_ext == "pdf" or file_content_type == "application/pdf":
+    if file_ext in _ASIC_EXTENSIONS or content_type in _ASIC_CONTENT_TYPES:
+        raise ValueError(
+            "ASiC containers (.asice, .asics, .sce, .scs) are not supported yet. "
+            "Please upload the signed document itself."
+        )
+    if file_ext in ZFO_EXTENSIONS or (
+        content_type == ZFO_MEDIA_TYPE and file_ext not in _BINARY_FILE_EXTENSIONS
+    ):
+        # A Czech data-box message: the envelope, then its attached files, each
+        # read by the loader a standalone upload of it would get.
+        loader = ZfoLoader(filepath, filename, raw_text=raw_text)
+    elif file_ext == "pdf" or file_content_type == "application/pdf":
         loader = SafePyPDFLoader(filepath)
     elif file_ext == "csv" or file_content_type == "text/csv":
         # Detect encoding for CSV files
@@ -344,12 +365,12 @@ def _mistral_ocr_client():
     try:
         from mistralai.client import Mistral
     except Exception as e:
-        raise RuntimeError(
+        raise ReaderMisconfigured(
             "mistralai package is required for OCR. Please install 'mistralai>=2.0.0' and set MISTRAL_API_KEY."
         ) from e
 
     if not MISTRAL_API_KEY:
-        raise RuntimeError(
+        raise ReaderMisconfigured(
             "MISTRAL_API_KEY is not set. Please configure it in environment variables."
         )
 
@@ -384,20 +405,54 @@ def _ocr_retries():
     )
 
 
+# HTTP statuses that say the OCR service, not the file, is the problem.
+_OCR_OUTAGE_STATUSES = frozenset({408, 425, 429})
+
+
+def _ocr_outage(exc: BaseException) -> Optional[str]:
+    """Why an OCR call failed, when it is the service's fault and not the file's.
+
+    Returns None for anything else (a 400 for a damaged or encrypted file, a
+    bug), which keeps propagating as it is.
+    """
+    import httpx
+
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int) and (
+        status_code in _OCR_OUTAGE_STATUSES or status_code >= 500
+    ):
+        return f"answered HTTP {status_code}"
+    if isinstance(exc, httpx.TimeoutException):
+        return "timed out"
+    if isinstance(exc, httpx.TransportError):
+        return "could not be reached"
+    if type(exc).__name__ == "NoResponseError":  # mistralai: no response at all
+        return "sent no response"
+    return None
+
+
 def _ocr_pages(client, document_payload: dict, include_image_base64: bool = False, **request_kwargs) -> list:
     """Run one Mistral OCR request and return the raw response pages (possibly empty).
 
-    Transient failures are retried (see :func:`_ocr_retries`); other errors
-    propagate unlogged, as each caller decides how severe a failure is.
+    Transient failures are retried (see :func:`_ocr_retries`). When they
+    persist, or the service cannot be reached, :class:`ReaderUnavailable` is
+    raised so the routes answer 503. Other errors propagate unlogged, as each
+    caller decides how severe a failure is.
     """
-    ocr_response = client.ocr.process(
-        model=MISTRAL_OCR_MODEL,
-        document=document_payload,
-        include_image_base64=include_image_base64,
-        include_blocks=False,  # paragraph bounding boxes are unused; keep responses small
-        retries=_ocr_retries(),
-        **request_kwargs,
-    )
+    try:
+        ocr_response = client.ocr.process(
+            model=MISTRAL_OCR_MODEL,
+            document=document_payload,
+            include_image_base64=include_image_base64,
+            include_blocks=False,  # paragraph bounding boxes are unused; keep responses small
+            retries=_ocr_retries(),
+            **request_kwargs,
+        )
+    except Exception as e:
+        cause = _ocr_outage(e)
+        if cause is None:
+            raise
+        raise ReaderUnavailable(f"Mistral OCR {cause}") from e
     pages = _field(ocr_response, "pages")
     return list(pages) if pages else []
 
@@ -1151,7 +1206,7 @@ class PandocDocxLoader:
         try:
             import pypandoc
         except Exception as e:
-            raise RuntimeError(
+            raise ReaderMisconfigured(
                 "pypandoc is required to extract .docx text via pandoc. "
                 "Please install 'pypandoc' and ensure the pandoc binary is available."
             ) from e
