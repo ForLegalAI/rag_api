@@ -131,6 +131,67 @@ def detect_file_encoding(filepath: str) -> str:
     return "utf-8"
 
 
+# Byte-order marks, longest first (UTF-32-LE starts with UTF-16-LE's).
+_TEXT_BOMS = (
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+# How much of a file chardet looks at; decoding still covers the whole file.
+_DETECT_SAMPLE_BYTES = 1024 * 1024
+
+
+def decode_text(raw: bytes, source: str = "") -> str:
+    """Decode a text file's bytes: by its byte-order mark, else as UTF-8, else
+    by chardet's candidates in order of confidence.
+
+    Raises ``RuntimeError("Error loading <source>")``, as langchain's
+    ``TextLoader`` does, when no candidate decodes the whole file.
+    """
+    for bom, encoding in _TEXT_BOMS:
+        if raw.startswith(bom):
+            try:
+                return raw.decode(encoding)
+            except UnicodeDecodeError:
+                break  # bytes that only look like a mark: detect as usual
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    # detect_all's result is a list of dicts whose keys grew across chardet
+    # releases (7.x adds mime_type); only "encoding" is read here.
+    for candidate in chardet.detect_all(raw[:_DETECT_SAMPLE_BYTES]):
+        encoding = candidate.get("encoding")
+        if not encoding:
+            continue
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    raise RuntimeError(f"Error loading {source}")
+
+
+class AutoEncodingTextLoader(TextLoader):
+    """``TextLoader`` with ``autodetect_encoding``, detecting by itself.
+
+    langchain_community's helper builds its ``FileEncoding`` from every key
+    of chardet's result, so chardet 7 (which adds ``mime_type``) breaks it;
+    chardet 7 is also the release that tells Czech Windows-1250 and
+    ISO-8859-2 apart, which earlier ones misread.
+    """
+
+    def __init__(self, file_path):
+        super().__init__(file_path, autodetect_encoding=True)
+
+    def lazy_load(self) -> Iterator[Document]:
+        with open(self.file_path, "rb") as f:
+            raw = f.read()
+        text = decode_text(raw, str(self.file_path))
+        yield Document(page_content=text, metadata={"source": str(self.file_path)})
+
+
 def cleanup_temp_encoding_file(loader) -> None:
     """
     Clean up temporary UTF-8 file if it was created for encoding conversion.
@@ -254,7 +315,7 @@ def get_loader(
         and file_ext not in _JSON_EXTENSIONS
     ):
         if raw_text:
-            loader = TextLoader(filepath, autodetect_encoding=True)
+            loader = AutoEncodingTextLoader(filepath)
         else:
             loader = UnstructuredMarkdownLoader(filepath)
     elif file_ext == "epub" or file_content_type == "application/epub+zip":
@@ -298,13 +359,13 @@ def get_loader(
     ]:
         loader = UnstructuredExcelLoader(filepath)
     elif file_ext in _JSON_EXTENSIONS or content_type in _JSON_CONTENT_TYPES:
-        loader = TextLoader(filepath, autodetect_encoding=True)
+        loader = AutoEncodingTextLoader(filepath)
     elif file_ext in known_source_ext or (
         file_content_type and file_content_type.find("text/") >= 0
     ):
-        loader = TextLoader(filepath, autodetect_encoding=True)
+        loader = AutoEncodingTextLoader(filepath)
     else:
-        loader = TextLoader(filepath, autodetect_encoding=True)
+        loader = AutoEncodingTextLoader(filepath)
         known_type = False
 
     return loader, known_type, file_ext
