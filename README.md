@@ -12,6 +12,7 @@
 > - **Legacy `.doc` is rejected** with a clear error asking the user to convert to `.docx` (the old binary format could not be loaded reliably).
 > - **Czech data-box messages (`.zfo`)** are read: the envelope (sender, recipient, reference numbers, delivery and acceptance times) written in Czech, then each attached file read as if uploaded on its own. See [Data-box messages](#data-box-messages-zfo).
 > - **`/text` can return pages** (`pages=true`), and an OCR outage is answered with **HTTP 503** instead of 400. See [Text extraction](#text-extraction-text).
+> - **Text-only keys**: services that only need `/text` can each have their own key (`TEXT_JWT_SECRET_<SERVICE>`) instead of `JWT_SECRET`.
 > - **Stored chunks number pages from 0** (`metadata.page`), as LibreChat's file search expects.
 > - **ASiC containers (`.asice`, `.asics`, `.sce`, `.scs`) are refused for now** with a clear "not supported yet" error. They are ZIP archives, and reading one safely needs its own limits (entry count, compression ratio, never extracting under an entry's own name), which are not built yet.
 >
@@ -220,6 +221,11 @@ The following environment variables are required to run the application:
 - `JWT_SECRET`: (Optional) The secret key used for verifying JWT tokens for requests.
   - The secret is only used for verification. This basic approach assumes a signed JWT from elsewhere.
   - Omit to run API without requiring authentication
+- `TEXT_JWT_SECRET_<SERVICE>`: (Optional, any number) Extra keys that verify tokens for `POST /text` **only**, one variable per service that needs text extraction, e.g. `TEXT_JWT_SECRET_OUTLOOK` and `TEXT_JWT_SECRET_KB`. Such a service then does not need `JWT_SECRET`, which signs tokens for every user on every route (and LibreChat's own logins). On every other route these keys are refused with 401. Generate one with `openssl rand -hex 32`.
+  - The token must be signed with HS256 and carry `exp` and a non-empty string `id`. It must not carry `aud`, and `iat`/`nbf` must not be in the future.
+  - The service refuses to start if one of these keys is set without `JWT_SECRET` (which would let every request through anyway), is the same as `JWT_SECRET` or another service's key, is shorter than 32 bytes, or has no service name (`TEXT_JWT_SECRET`). A variable left empty counts as not set.
+  - The log names the service whose key was used for each request. To revoke a service, remove its variable and restart. To replace a key without an interruption, set the new one under a second name (e.g. `TEXT_JWT_SECRET_OUTLOOK_2`), switch the service over, then remove the old one.
+  - A key holder can upload files, and so use Mistral OCR credit, and picks the name of the temporary folder (`id` or `entity_id`) for the upload. No maximum token lifetime is enforced: issue short-lived tokens. `/text` stores nothing and gives no access to stored documents.
 
 - `COLLECTION_NAME`: (Optional) The name of the collection in the vector store. Default value is "testcollection".
 - `CHUNK_SIZE`: (Optional) The size of the chunks for text processing. Default value is "1500".

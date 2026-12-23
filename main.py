@@ -21,7 +21,7 @@ from app.config import (
     logger,
     vector_store,
 )
-from app.middleware import security_middleware
+from app.middleware import security_middleware, validate_jwt_settings
 from app.routes import document_routes, pgvector_routes
 from app.services.database import PSQLDatabase, ensure_vector_indexes
 from app.services.vector_store.factory import close_vector_store_connections
@@ -30,6 +30,8 @@ from app.services.vector_store.factory import close_vector_store_connections
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup logic goes here
+    validate_jwt_settings()
+
     # Create bounded thread pool executor based on CPU cores
     max_workers = min(
         int(os.getenv("RAG_THREAD_POOL_SIZE", str(os.cpu_count()))), 8
