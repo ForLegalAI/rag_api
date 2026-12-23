@@ -48,9 +48,9 @@ The API will evolve over time to employ different querying/re-ranking methods, e
 An `.odt` is read from its XML and converted with **pandoc**. On `/text` it gives the same kind of Markdown as a `.docx`, and the `DOCX_TEXT_*` settings below apply to it too; the embedding routes get the final text without comments, with one line per table row. Pandoc's own `.odt` reader is not used, because it leaves out table header rows, nested tables, dates and other fields, text boxes, deleted text and comments.
 
 - **Tracked changes** follow `DOCX_TEXT_TRACK_CHANGES`: `all` marks insertions and deletions with author and date and shows comments, `accept` gives the final text, `reject` the original.
-- **List numbers** are those of the document, also where a list goes on after other text or starts at another number. A nested level shows its own number under its parent (`1.` under `7.`, not `7.1.`); a number that cannot be determined becomes a bullet.
-- **Not read:** pictures and their descriptions, embedded objects (charts, formulas), link addresses, and automatic heading numbers.
-- **Errors:** a damaged or password-protected file, and one too large or too complex (over 16 MiB of XML, or over a minute or 1 GB in pandoc), are answered with a 400 that says so. At most two files are converted at once. `DOCX_TEXT_USE_PANDOC=False` has no effect on `.odt`, which has no other reader.
+- **List numbers** are those of the document, also where a list goes on after other text or starts at another number. A nested level shows its own number under its parent (`1.` under `7.`, not `7.1.`), or under a bullet when it goes on after other text; a number that cannot be determined becomes a bullet. With `all`, the numbers are those of the final text and a deleted item has none. An item whose whole text was deleted can still take a number.
+- **Not read:** pictures and their descriptions, embedded objects (charts, formulas), link addresses, automatic heading numbers, and the mark of a paragraph break that was inserted or deleted without text. Text formatted as hidden is read like any other.
+- **Errors:** a damaged or password-protected file, and one too large or too complex (over 16 MiB or 500,000 elements of XML, or over a minute or 1 GB in pandoc), are answered with a 400 that says so. At most two `.odt` files are read at once; others wait. `DOCX_TEXT_USE_PANDOC=False` has no effect on `.odt`, which has no other reader.
 - `.ods`, `.odp` and `.ott` are not supported.
 
 ## Data-box messages (`.zfo`)

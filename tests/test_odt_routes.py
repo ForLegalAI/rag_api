@@ -6,6 +6,7 @@ import pytest
 from tests.test_main import auth_headers, override_vector_store  # noqa: F401 (fixtures)
 from tests.test_zfo_routes import post_embed, post_text, stored  # noqa: F401
 from tests.utils.odt_fixtures import CONSTRUCTS, MEDIA_TYPE, odt, p
+from tests.utils.test_odt import pytestmark  # noqa: F401 (skips without pandoc)
 from tests.utils.zfo_fixtures import dm_file, message_xml, zfo
 
 

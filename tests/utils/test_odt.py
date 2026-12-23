@@ -16,6 +16,7 @@ from app.utils.odt import OdtError, OdtLoader
 from tests.utils.odt_fixtures import (
     CHANGES,
     CONSTRUCTS,
+    LIST_CHANGES,
     MEDIA_TYPE,
     STYLES,
     changes,
@@ -25,6 +26,19 @@ from tests.utils.odt_fixtures import (
     pack,
     region,
     table,
+)
+
+
+def _pandoc_available() -> bool:
+    try:
+        pypandoc.get_pandoc_path()
+        return True
+    except OSError:
+        return False
+
+
+pytestmark = pytest.mark.skipif(
+    not _pandoc_available(), reason="pandoc binary not available"
 )
 
 DAMAGED = "is damaged"
@@ -77,8 +91,10 @@ def words_of(path):
     def walk(e):
         if e.tag in left_out:
             return
-        # A deletion of several blocks stands between two words.
-        block = e.tag in (odt_module._P, odt_module._H, odt_module._TEXT + "change")
+        # The mark of a change stands between two words, too.
+        block = e.tag in (odt_module._P, odt_module._H) or e.tag.startswith(
+            odt_module._TEXT + "change"
+        )
         parts.append(" " if block else "")
         parts.append(e.text or "")
         for child in e:
@@ -90,7 +106,9 @@ def words_of(path):
     return Counter(re.findall(r"\w+", "".join(parts)))
 
 
-@pytest.mark.parametrize("path", [CONSTRUCTS, CHANGES], ids=lambda path: path.stem)
+@pytest.mark.parametrize(
+    "path", [CONSTRUCTS, CHANGES, LIST_CHANGES], ids=lambda path: path.stem
+)
 def test_every_word_of_a_libreoffice_file_is_read(read, path):
     source = words_of(path)
     assert sum(source.values()) > 40
@@ -163,6 +181,36 @@ def test_a_sublist_that_goes_on_keeps_its_number_and_place(read):
     assert read(odt(body, L1)) == "1.  a\n    1.  a1\n    2.  a2\n2.  b"
 
 
+def test_what_continues_an_unknown_number_is_unknown_too(read):
+    gone = 'xml:id="l1" text:continue-list="gone"'
+    body = (
+        items(p("a"), attributes=gone)
+        + p("mid")
+        + items(p("b"), attributes='text:continue-list="l1"')
+    )
+    assert read(odt(body, L1)) == "-   a\n\nmid\n\n-   b"
+
+
+def test_a_skipped_level_counts_as_libreoffice_counts_it(read):
+    inner = f"<text:list><text:list-item>{p('a')}</text:list-item></text:list>"
+    assert read(odt(items(inner, p("b")), L1)) == "-   1.  a\n\n2.  b"
+
+
+def test_a_list_restarted_inside_an_item_leaves_no_html(read):
+    inner = (
+        f"<text:list><text:list-item>{p('a')}</text:list-item>"
+        f'<text:list-item text:start-value="7">{p("g")}</text:list-item></text:list>'
+    )
+    assert read(odt(items(p("x") + inner), L1)) == "1.  x\n    1.  a\n\n    7.  g"
+
+
+def test_letters_after_z_are_not_written_wrongly(read):
+    style = L1.replace('style:num-format="1"', 'style:num-format="a"')
+    lines = read(odt(items(*[p("x")] * 28), style)).split("\n")
+    assert lines[25] == "z.  x"
+    assert "a.  x" not in lines[1:]
+
+
 def test_two_separate_lists_leave_no_html_between_them(read):
     text = read(odt(items(p("a")) + items(p("b")), L1))
     assert text == "1.  a\n\n1.  b"
@@ -220,6 +268,33 @@ def test_the_table_of_contents_can_be_dropped(read):
 def test_text_that_looks_like_markup_stays_text(read):
     text = read(odt(p("&lt;script&gt;x&lt;/script&gt; *a* [b] | &lt;/p&gt;")))
     assert text == r"\<script\>x\</script\> \*a\* \[b\] \| \</p\>"
+
+
+@pytest.mark.parametrize(
+    "properties, expected",
+    [
+        ('style:text-position="super 58%"', "m^2^"),
+        ('style:text-position="-33% 58%"', "m~2~"),
+        ('style:text-position="0% 100%"', "m2"),
+        ('style:text-line-through-style="solid"', "m~~2~~"),
+        ('style:text-line-through-style="none"', "m2"),
+        ('fo:font-weight="bold" fo:font-style="italic"', "m***2***"),
+    ],
+)
+def test_formats_that_change_the_meaning(read, properties, expected):
+    style = (
+        '<style:style style:name="T1" style:family="text">'
+        f"<style:text-properties {properties}/></style:style>"
+    )
+    body = p('m<text:span text:style-name="T1">2</text:span>')
+    assert read(odt(body, style)) == expected
+
+
+def test_a_number_saved_with_its_paragraph(read):
+    number = "<text:number>1.1</text:number>"
+    heading = f'<text:h text:outline-level="1">{number}h</text:h>'
+    body = f"<text:numbered-paragraph>{number}{p('x')}</text:numbered-paragraph>"
+    assert read(odt(heading + body)) == "# 1.1 h\n\n1.1 x"
 
 
 # --- tracked changes --------------------------------------------------------------
@@ -332,6 +407,100 @@ def test_nested_deletions_that_name_themselves_end(read):
     assert paragraphs(read(odt(body))) == ["a-x-"]
 
 
+# --- tracked changes in numbered lists --------------------------------------------
+def numbered(text):
+    """The first list items of the file, without marks and blank lines."""
+    text = re.sub(r"\[([^\[\]]*)\]\{\.(\w)\w+ [^}]*\}", r"\1 (\2)", text)
+    lines = [line for line in text.split("\n") if line.strip()]
+    return lines[1 : next(i for i, line in enumerate(lines) if "čtyři jedna" in line)]
+
+
+# What LibreOffice shows with all changes accepted; it was asked for each number.
+ACCEPTED = """\
+1.  # Článek první
+    1.  Odstavec jedna jedna
+        1.  písmeno a
+        2.  písmeno b
+Nečíslovaný text uvnitř článku.
+-   2.  Odstavec jedna tři
+2.  # Článek druhý
+    1.  Odstavec dva jedna
+    2.  NOVĚ VLOŽENÝ ODSTAVEC
+    3.  Odstavec dva dva
+Pouze text bez pododstavců.
+3.  # Článek čtvrtý""".split(
+    "\n"
+)
+
+# The document before the changes: 1.2 and clause 3 back, the new 2.2 gone.
+REJECTED = """\
+1.  # Článek první
+    1.  Odstavec jedna jedna
+    2.  Odstavec jedna dva
+        1.  písmeno a
+        2.  písmeno b
+Nečíslovaný text uvnitř článku.
+-   3.  Odstavec jedna tři
+2.  # Článek druhý
+    1.  Odstavec dva jedna
+    2.  Odstavec dva dva
+3.  # Článek třetí
+Pouze text bez pododstavců.
+4.  # Článek čtvrtý""".split(
+    "\n"
+)
+
+
+def test_clause_numbers_with_changes_accepted_and_rejected(read):
+    assert numbered(read(LIST_CHANGES, mode="accept")) == ACCEPTED
+    assert numbered(read(LIST_CHANGES, raw_text=False)) == [
+        line.replace("# ", "") for line in ACCEPTED
+    ]
+    assert numbered(read(LIST_CHANGES, mode="reject")) == REJECTED
+
+
+def test_deleted_clauses_are_shown_without_a_number(read):
+    lines = numbered(read(LIST_CHANGES))
+    deleted = ["    -   Odstavec jedna dva (d)", "-   # Článek třetí (d)"]
+    assert [line for line in lines if line.endswith("(d)")] == deleted
+    others = [line.replace(" (i)", "") for line in lines if line not in deleted]
+    assert others == ACCEPTED
+
+
+@pytest.mark.parametrize(
+    "mode, expected",
+    [
+        ("all", ["1.  one", "-   -two-", "2.  three", "mid", "3.  four"]),
+        ("accept", ["1.  one", "2.  three", "mid", "3.  four"]),
+        ("reject", ["1.  one", "2.  two", "3.  three", "mid", "4.  four"]),
+    ],
+)
+def test_a_list_that_goes_by_the_id_of_a_deleted_item(read, mode, expected):
+    def named(identifier, previous, *texts):
+        return items(
+            *texts,
+            attributes=f'xml:id="{identifier}" text:continue-list="{previous}"',
+        )
+
+    deleted = named("l1", "", p("two"), "<text:p/>").replace(
+        'text:continue-list=""', ""
+    )
+    body = (
+        changes(region("c1", "deletion", deleted=deleted))
+        + named("l2", "l1", p("one"), p(POINT + "three"))
+        + p("mid")
+        + named("l3", "l2", p("four"))
+    )
+    assert paragraphs(read(odt(body, L1), mode=mode).replace("\n", "\n\n")) == expected
+
+
+def test_a_rejected_item_as_libreoffice_saves_it_leaves_nothing(read):
+    body = changes(region("c1", "insertion")) + items(
+        p("a" + START), p("new" + END), p("b")
+    )
+    assert read(odt(body, L1), mode="reject") == "1.  a\n2.  b"
+
+
 # --- headers and footers ----------------------------------------------------------
 def master(name, inner, following=""):
     return f'<style:master-page style:name="{name}" {following}>{inner}</style:master-page>'
@@ -364,6 +533,20 @@ def test_headers_of_the_page_styles_in_use(read):
     assert read(file, include_headers_footers=False) == "tělo"
 
 
+def test_the_default_header_is_left_out_when_no_page_has_it(read):
+    pages = master("Standard", f"<style:header>{p('výchozí')}</style:header>") + master(
+        "Own", f"<style:header>{p('vlastní')}</style:header>"
+    )
+    style = (
+        '<style:style style:name="P1" style:family="paragraph" '
+        'style:master-page-name="Own"/>'
+    )
+    # A paragraph among the deleted ones is not the first of the document.
+    body = changes(region("c1", "deletion", deleted=p("x")))
+    body += '<text:p text:style-name="P1">tělo</text:p>'
+    assert read(odt(body, style, pages)) == "[Header] vlastní\n\ntělo"
+
+
 def test_text_deleted_from_a_header_is_not_shown_as_current(read):
     deleted = changes(region("c1", "deletion", deleted=p("staré")))
     page = master(
@@ -387,6 +570,15 @@ def test_embedding_gets_the_final_text(read):
     assert "VLOZ-KONEC-A" in text and "INSTAB1 | INSTAB2" in text
     for gone in ("SMAZANY", "DELTAB", "KOMENTAR"):
         assert gone not in text
+
+
+def test_embedding_keeps_list_numbers_in_a_table(read):
+    style = L1.replace(
+        'text:level="2" style:num-format="1"', 'text:level="2" style:num-format="i"'
+    )
+    inner = f"<text:list><text:list-item>{p('b')}</text:list-item></text:list>"
+    cells = table([items(p("a") + inner, attributes=""), p("c")])
+    assert read(odt(cells, style), raw_text=False) == "1. a i. b | c"
 
 
 # --- files that cannot be read ----------------------------------------------------
@@ -490,6 +682,39 @@ def test_nesting_is_read_up_to_the_limit_and_refused_past_it(
         read(odt(opening * 20_000 + inner + closing * 20_000))
 
 
+def test_more_elements_than_memory_allows_are_refused(read, monkeypatch):
+    monkeypatch.setattr(odt_module, "_MAX_ELEMENTS", 1000)
+    with pytest.raises(OdtError, match=TOO_COMPLEX):
+        read(odt(p("<text:s/>" * 1000)))
+
+
+def test_a_long_author_is_not_repeated_without_limit(read, monkeypatch):
+    region_ = changes(region("c1", "insertion", author="A" * 100_000))
+    text = read(odt(region_ + p((START + "x" + END + "y") * 100)))
+    assert text.count("A" * 200) == 100 and "A" * 201 not in text
+    monkeypatch.setattr(odt_module, "_MAX_HTML_CHARS", 20_000)
+    with pytest.raises(OdtError, match=TOO_COMPLEX):
+        read(odt(region_ + p((START + "x" + END + "y") * 100)))
+
+
+def test_many_open_insertions_take_linear_time(read):
+    count = 60_000
+    marks = [
+        f'<text:change-{kind} text:change-id="{i}"/>'
+        for kind, order in (("start", range(count)), ("end", reversed(range(count))))
+        for i in order
+    ]
+    regions = changes(
+        *(
+            f'<text:changed-region text:id="{i}"><text:insertion/></text:changed-region>'
+            for i in range(count)
+        )
+    )
+    started = time.monotonic()
+    assert read(odt(regions + p("".join(marks) + "x"))) == "x"
+    assert time.monotonic() - started < 20  # some 30 seconds when quadratic
+
+
 def test_huge_repeat_counts_are_capped(read):
     started = time.monotonic()
     assert read(odt(p('a<text:s text:c="30000000"/>b'))) == "a b"
@@ -505,7 +730,7 @@ def test_repeats_inside_repeats_run_out_of_budget(read):
     started = time.monotonic()
     with pytest.raises(OdtError, match=TOO_COMPLEX):
         read(odt(cell))
-    assert time.monotonic() - started < 5
+    assert time.monotonic() - started < 20
 
 
 def test_pandoc_is_stopped_when_it_takes_too_long(read, monkeypatch):

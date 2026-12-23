@@ -1,7 +1,6 @@
 """``.odt`` files for the tests.
 
-``fixtures/odt_constructs.odt`` and ``fixtures/odt_changes.odt`` were saved by
-LibreOffice 24.2, so they hold what it really writes. :func:`odt` builds small
+The files in ``fixtures`` were saved by LibreOffice 24.2, so they hold what it really writes. :func:`odt` builds small
 ones for single constructs and for damaged or hostile files.
 """
 
@@ -11,6 +10,7 @@ from pathlib import Path
 
 CONSTRUCTS = Path(__file__).parent / "fixtures" / "odt_constructs.odt"
 CHANGES = Path(__file__).parent / "fixtures" / "odt_changes.odt"
+LIST_CHANGES = Path(__file__).parent / "fixtures" / "odt_list_changes.odt"
 MEDIA_TYPE = "application/vnd.oasis.opendocument.text"
 
 _NAMESPACES = (

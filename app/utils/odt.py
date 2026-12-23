@@ -44,14 +44,17 @@ from app.utils.errors import ReaderMisconfigured
 ODT_EXTENSIONS = frozenset({"odt"})
 ODT_MEDIA_TYPE = "application/vnd.oasis.opendocument.text"
 
-# Uncompressed size of one XML part; parsed, it takes about ten times that.
+# Uncompressed size of one XML part, and its elements: parsed, each takes some
+# 250 bytes however short it is. 1,200 pages have about 10,000.
 _MAX_PART_BYTES = 16 * 1024 * 1024
+_MAX_ELEMENTS = 500_000
 _MAX_DEPTH = 200  # XML nesting; a real document stays well below 50
 _MAX_HTML_CHARS = 32 * 1024 * 1024
 _MAX_REPEAT = 64  # copies written of one repeated cell or row
 _PANDOC_TIMEOUT_SECONDS = 60
 _PANDOC_HEAP = "1g"
-# A dense file can take pandoc close to its whole heap.
+_MAX_AUTHOR_CHARS = 200  # repeated at every mark of a tracked change
+# Files read at once: a dense one takes hundreds of MB, in pandoc up to its heap.
 _CONVERSIONS = threading.BoundedSemaphore(2)
 
 _DAMAGED = "This .odt file is damaged and cannot be read."
@@ -118,21 +121,27 @@ _SKIPPED = frozenset(
 _SPACES = re.compile(r"[ \t\r\n]+")
 _TAG = re.compile(r"<[^>]*>")
 # What pandoc writes between two lists that follow each other directly.
-_LIST_SEPARATOR = re.compile(r"\n*```\{=html\}\n<!-- -->\n```\n*|\n+<!-- -->\n+")
+# (indented when they are inside a list item).
+_LIST_SEPARATOR = re.compile(
+    r"\n+([ \t]*)```\{=html\}\n\1<!-- -->\n\1```\n+|\n+[ \t]*<!-- -->\n+"
+)
 
 # Pandoc keeps "data-" on an id only; .docx comments have a plain one.
 _COMMENT_ID = re.compile(r'(\{\.comment-(?:start|end) )data-(id="\d+")')
 
 
 # --- the ZIP and its XML ----------------------------------------------------------
-class _DepthLimitedBuilder(ET.TreeBuilder):
-    """Refuses deep nesting while parsing, before anything recurses into it."""
+class _LimitedBuilder(ET.TreeBuilder):
+    """Refuses deep nesting while parsing, before anything recurses into it,
+    and more elements than fit in memory."""
 
     _depth = 0
+    _count = 0
 
     def start(self, tag, attrs):
         self._depth += 1
-        if self._depth > _MAX_DEPTH:
+        self._count += 1
+        if self._depth > _MAX_DEPTH or self._count > _MAX_ELEMENTS:
             raise OdtError(_TOO_COMPLEX)
         return super().start(tag, attrs)
 
@@ -159,7 +168,7 @@ def _parse(data: bytes) -> ET.Element:
     # DOCTYPE; without one no entity is ever expanded or fetched.
     if "\x00" in text or "<!DOCTYPE" in text or "<!ENTITY" in text:
         raise OdtError(_DAMAGED)
-    parser = ET.XMLParser(target=_DepthLimitedBuilder())
+    parser = ET.XMLParser(target=_LimitedBuilder())
     try:
         parser.feed(text)
         return parser.close()
@@ -192,10 +201,13 @@ def _read_archive(filepath: str) -> Tuple[ET.Element, Optional[ET.Element]]:
         zlib.error,
         KeyError,
         EOFError,
+        OSError,
+        UnicodeDecodeError,  # the name of an entry
         NotImplementedError,  # a compression method zipfile does not have
-        RuntimeError,  # an entry flagged as encrypted
     ):
         raise OdtError(_DAMAGED) from None
+    except RuntimeError:  # an entry flagged as encrypted
+        raise OdtError(_ENCRYPTED) from None
     return _parse(content), styles
 
 
@@ -215,38 +227,51 @@ def _int(value: Optional[str], default: int) -> int:
         return default
 
 
+# What a style can say about a run of text: the HTML tags, inside out. In a
+# style None means "as around it".
+_FORMATS = ("sub", "sup", "del", "strong", "em")
+_PLAIN = (False,) * len(_FORMATS)
+
+
 class _Styles:
-    """Bold and italic of the text styles, and the list styles' levels."""
+    """The format of the text styles, and the list styles' levels."""
 
     def __init__(self, *roots: Optional[ET.Element]):
-        self._text: Dict[str, Tuple[Optional[bool], Optional[bool], Optional[str]]] = {}
+        self._text: Dict[str, Tuple[Tuple[Optional[bool], ...], Optional[str]]] = {}
         self._lists: Dict[str, Dict[int, _Level]] = {}
         for root in roots:
             if root is None:
                 continue
             for style in root.iter(_STYLE + "style"):
                 if style.get(_STYLE + "family") == "text":
-                    self._add_text_style(style)
+                    self._text[style.get(_STYLE + "name", "")] = (
+                        self._format(style.find(_STYLE + "text-properties")),
+                        style.get(_STYLE + "parent-style-name"),
+                    )
             for style in root.iter(_TEXT + "list-style"):
                 self._lists[style.get(_STYLE + "name", "")] = {
                     _int(level.get(_TEXT + "level"), 0): self._level(level)
                     for level in style
                 }
 
-    def _add_text_style(self, style: ET.Element) -> None:
-        bold = italic = None
-        properties = style.find(_STYLE + "text-properties")
-        if properties is not None:
-            weight = properties.get(_FO + "font-weight")
-            slant = properties.get(_FO + "font-style")
-            if weight is not None:
-                bold = weight == "bold" or _int(weight, 0) >= 600
-            if slant is not None:
-                italic = slant in ("italic", "oblique")
-        self._text[style.get(_STYLE + "name", "")] = (
-            bold,
-            italic,
-            style.get(_STYLE + "parent-style-name"),
+    @staticmethod
+    def _format(properties: Optional[ET.Element]) -> Tuple[Optional[bool], ...]:
+        if properties is None:
+            return (None,) * len(_FORMATS)
+        weight = properties.get(_FO + "font-weight")
+        slant = properties.get(_FO + "font-style")
+        line = properties.get(_STYLE + "text-line-through-style")
+        # "super 58%", "sub 58%", or how far it is raised: "33% 58%", "-33% 58%"
+        position = (properties.get(_STYLE + "text-position") or "").split()[:1]
+        raised = {"super": 1, "sub": -1}.get("".join(position))
+        if raised is None and position:
+            raised = _int(position[0].rstrip("%").split(".")[0], 0)
+        return (
+            None if raised is None else raised < 0,
+            None if raised is None else raised > 0,
+            None if line is None else line != "none",
+            None if weight is None else weight == "bold" or _int(weight, 0) >= 600,
+            None if slant is None else slant in ("italic", "oblique"),
         )
 
     @staticmethod
@@ -259,19 +284,15 @@ class _Styles:
             _int(level.get(_TEXT + "start-value"), 1),
         )
 
-    def text(self, name: Optional[str], outer: Tuple[bool, bool]) -> Tuple[bool, bool]:
-        """(bold, italic) of a span with this style inside ``outer``."""
-        bold = italic = None
+    def text(self, name: Optional[str], outer: Tuple[bool, ...]) -> Tuple[bool, ...]:
+        """The format of a span with this style inside ``outer``."""
+        known: Tuple[Optional[bool], ...] = (None,) * len(_FORMATS)
         for _ in range(20):  # styles can name each other in a circle
-            if name not in self._text or (bold is not None and italic is not None):
+            if name not in self._text or None not in known:
                 break
-            own_bold, own_italic, name = self._text[name]
-            bold = own_bold if bold is None else bold
-            italic = own_italic if italic is None else italic
-        return (
-            outer[0] if bold is None else bold,
-            outer[1] if italic is None else italic,
-        )
+            own, name = self._text[name]
+            known = tuple(o if k is None else k for k, o in zip(known, own))
+        return tuple(o if k is None else k for k, o in zip(known, outer))
 
     def level(self, style: Optional[str], level: int) -> _Level:
         return self._lists.get(style or "", {}).get(level) or _Level()
@@ -294,13 +315,67 @@ class _Paragraph:
     html: str
 
 
+class _Chain:
+    """The counters of one list of the document, by level. A list is written
+    as several <text:list> when other text stands between its items."""
+
+    def __init__(self, known: bool = True) -> None:
+        self.counts: Dict[int, int] = {}
+        # Levels below this one start from their first number; the others are
+        # not known when the list goes on from one that cannot be found.
+        self.known_below = 0 if known else _MAX_DEPTH
+
+
+@dataclass(eq=False)
+class _Place:
+    """The list item a paragraph stands in."""
+
+    chain: _Chain
+    level: int
+    look: _Level
+    numbered: bool  # False for a <text:list-header>
+    restart: Optional[int]
+    counted: bool  # False for a deleted item that is only shown
+    above: Tuple[int, ...]  # the first numbers of the levels above
+    new: bool = True  # nothing of the item is written yet
+
+    def take_number(self) -> Tuple[Optional[str], int]:
+        """The item's <ol type> and number; the type is None for a bullet. A
+        wrong clause number is worse than none, so one that is not known, or
+        that pandoc cannot write (letters after z), becomes a bullet."""
+        if not self.counted:
+            return None, 0
+        chain, level = self.chain, self.level
+        known = (
+            self.restart is not None
+            or level in chain.counts
+            or level > chain.known_below
+        )
+        number = chain.counts.get(level, self.look.start - 1) + 1
+        if self.restart is not None:
+            number = self.restart
+        chain.counts = {k: v for k, v in chain.counts.items() if k <= level}
+        # A level skipped on the way down counts as an item: after 1.1.1 comes
+        # 1.2, also when there is no 1.1.
+        for skipped, start in enumerate(self.above, 1):
+            if skipped > chain.known_below:
+                chain.counts.setdefault(skipped, start)
+        chain.known_below = min(chain.known_below, level)
+        if self.look.kind is None or not self.numbered or not known:
+            return None, 0
+        chain.counts[level] = number
+        if self.look.kind in "aA" and not 1 <= number <= 26:
+            return None, 0
+        return self.look.kind, number
+
+
 @dataclass
 class _ListBlock:
     kind: Optional[str]  # <ol type>, None for bullets
     start: int
-    numbering: Dict[int, int]  # the counters it belongs to, by level
+    chain: _Chain
     level: int
-    items: List["_Flow"] = field(default_factory=list)
+    items: List[List[object]] = field(default_factory=list)  # blocks of each
 
 
 @dataclass
@@ -309,53 +384,131 @@ class _Table:
     body: List[List["_Flow"]]
 
 
-# (bold, italic, tracked change) of a run of text
-_Format = Tuple[bool, bool, Optional[_Region]]
+# (format, tracked change) of a run of text
+_Format = Tuple[Tuple[bool, ...], Optional[_Region]]
 
 
 class _Flow:
-    """The blocks of one container (the body, a cell, a list item, a note),
-    and the paragraph being written into it."""
+    """The blocks of one container (the body, a cell, a note), and the
+    paragraph being written into it."""
 
     def __init__(self) -> None:
         self.blocks: List[object] = []
+        self.lists: List[_ListBlock] = []  # the open ones, outermost first
+        self.place: Optional[_Place] = None  # where the walk is
+        self.at: Optional[_Place] = None  # where the open paragraph stands
         self.tag = "p"
         self.runs: List[Tuple[_Format, str]] = []
         self.floats: List[object] = []  # text boxes, put after their paragraph
         # The paragraph ended inside a rejected insertion: the next one goes on.
         self.pending = False
 
-    def close_paragraph(self) -> None:
-        """Write the current paragraph, but keep its text boxes for later."""
-        text = _render_runs(self.runs)
+    def add(self, block: Optional[object], place: Optional[_Place]) -> None:
+        """Put a block where it stands; None for an item without text."""
+        target = self.blocks
+        if place is None:
+            self.lists = []
+        elif place.new:
+            place.new = False
+            target = self._new_item(place)
+        else:
+            while self.lists and self.lists[-1].level > place.level:
+                self.lists.pop()
+            if self.lists and self.lists[-1].chain is place.chain:
+                target = self.lists[-1].items[-1]
+            else:
+                self.lists = []
+        if block is not None:
+            target.append(block)
+
+    def _new_item(self, place: _Place) -> List[object]:
+        kind, number = place.take_number()
+        chain, level, lists = place.chain, place.level, self.lists
+        while lists and (lists[-1].chain is not chain or lists[-1].level >= level):
+            lists.pop()
+        if not lists and level > 1:
+            # Goes on after other text: a bullet stands for the item above, so
+            # that 1.2 is not read as clause 2.
+            lists.append(_ListBlock(None, 0, chain, 1, [[]]))
+            self.blocks.append(lists[0])
+        siblings = lists[-1].items[-1] if lists else self.blocks
+        block = siblings[-1] if siblings else None
+        if not (
+            isinstance(block, _ListBlock)
+            and block.chain is chain
+            and (block.level, block.kind) == (level, kind)
+            and (kind is None or number == block.start + len(block.items))
+        ):
+            block = _ListBlock(kind, number, chain, level)
+            siblings.append(block)
+        block.items.append([])
+        lists.append(block)
+        return block.items[-1]
+
+    def begin(self) -> None:
+        if not self.pending:
+            self.end()
+
+    def has_text(self) -> bool:
+        return any(text.strip() for _, text in self.runs)
+
+    def close_paragraph(self, keep_empty: bool = False) -> None:
+        """Write the current paragraph, but keep its text boxes for later.
+        With ``keep_empty`` an item without text still takes its number."""
+        text = _render_runs(self.runs).strip()
         self.runs = []
-        if text.strip():
-            self.blocks.append(_Paragraph(self.tag, text.strip()))
+        at = self.at
+        if text:
+            self.add(_Paragraph(self.tag, text), at)
+        elif keep_empty and at is not None and at.new and at.counted:
+            self.add(None, at)
         self.tag = "p"
 
-    def end(self) -> None:
-        self.close_paragraph()
+    def end(self, keep_empty: bool = False) -> None:
+        self.close_paragraph(keep_empty)
         self.pending = False
-        self.blocks.extend(self.floats)
+        for block in self.floats:
+            self.add(block, self.at)
         self.floats = []
+        self.at = self.place
 
 
 def _attributes(author: str, date: str) -> str:
     return f'data-author="{html.escape(author)}" data-date="{html.escape(date)}"'
 
 
+def _label(kind: str, number: int) -> str:
+    """A list number as text, for a list inside a line of a table."""
+    if kind in "aA":
+        return f"{chr(ord(kind) + number - 1)}."
+    if kind in "iI" and 0 < number < 4000:
+        label = ""
+        for value, digits in _ROMAN:
+            label += digits * (number // value)
+            number %= value
+        return f"{label.lower() if kind == 'i' else label}."
+    return f"{number}."
+
+
+_ROMAN = list(
+    zip(
+        (1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1),
+        "M CM D CD C XC L XL X IX V IV I".split(),
+    )
+)
+
+
 def _render_runs(runs: List[Tuple[_Format, str]]) -> str:
     parts = []
     # By identity: two changes by one author on one day stay two changes.
-    for (bold, italic, _), group in groupby(
-        runs, key=lambda run: (run[0][0], run[0][1], id(run[0][2]))
-    ):
+    for _, group in groupby(runs, key=lambda run: (run[0][0], id(run[0][1]))):
         group = list(group)
-        region = group[0][0][2]
+        formats, region = group[0][0]
         text = "".join(part for _, part in group)
         if text.strip():
-            text = f"<strong>{text}</strong>" if bold else text
-            text = f"<em>{text}</em>" if italic else text
+            for tag, wanted in zip(_FORMATS, formats):
+                if wanted:
+                    text = f"<{tag}>{text}</{tag}>"
             if region is not None:
                 attributes = _attributes(region.author, region.date)
                 text = f'<span class="{region.kind}" {attributes}>{text}</span>'
@@ -387,15 +540,22 @@ class _Converter:
         self.closed = {
             e.get(_TEXT + "change-id") for e in root.iter(_TEXT + "change-end")
         }
-        self.open: List[str] = []  # insertions being read
+        self.open: Dict[str, int] = {}  # insertions being read
         self.deleting: Optional[_Region] = None
-        self.format = (False, False)
+        self.format = _PLAIN
+        self.label: Optional[str] = None  # the number of the next paragraph
         self.notes: List[str] = []
         self.in_note = False
         self.comments: Dict[str, int] = {}
         self.comment_count = 0
-        self.lists_by_id: Dict[str, Dict[int, int]] = {}
-        self.lists_by_style: Dict[str, Dict[int, int]] = {}
+        self.chains_by_id: Dict[str, _Chain] = {}
+        self.chains_by_style: Dict[str, _Chain] = {}
+        # A deleted item that began its list keeps the id the list goes by.
+        self.deleted_lists = {
+            e.get(_XML_ID)
+            for changes in root.iter(_TEXT + "tracked-changes")
+            for e in changes.iter(_LIST)
+        }
         self.written = 0
 
     # tracked changes
@@ -414,8 +574,8 @@ class _Converter:
                 info = info if info is not None else change
                 regions[identifier] = _Region(
                     kind,
-                    info.findtext(_DC + "creator") or "",
-                    info.findtext(_DC + "date") or "",
+                    (info.findtext(_DC + "creator") or "")[:_MAX_AUTHOR_CHARS],
+                    (info.findtext(_DC + "date") or "")[:_MAX_AUTHOR_CHARS],
                     [b for b in change if b.tag != _OFFICE + "change-info"],
                 )
         return regions
@@ -429,53 +589,79 @@ class _Converter:
             return None
         if self.deleting is not None:
             return self.deleting
-        return self.regions[self.open[-1]] if self.open else None
+        return self.regions[next(reversed(self.open))] if self.open else None
 
     def _start_change(self, e: ET.Element) -> None:
         identifier = e.get(_TEXT + "change-id")
         region = self.regions.get(identifier)
         if region and region.kind == "insertion" and identifier in self.closed:
-            self.open.append(identifier)
+            self.open[identifier] = self.open.get(identifier, 0) + 1
 
     def _end_change(self, e: ET.Element) -> None:
         identifier = e.get(_TEXT + "change-id")
         if identifier in self.open:
-            self.open.remove(identifier)
+            self.open[identifier] -= 1
+            if not self.open[identifier]:
+                del self.open[identifier]
 
     def _deletion(self, e: ET.Element, flow: _Flow, inside_paragraph: bool) -> None:
         """Put deleted text back where it was.
 
         Several deleted blocks split the paragraph the mark is in: the text
         before the mark belongs to the first of them, the text after it to
-        the last. Each region is written once, however many marks name it.
+        the last. The paragraph keeps its own list item for the part it began
+        with; the other parts stand where the deleted blocks stood. Each
+        region is written once, however many marks name it.
         """
         region = self.regions.get(e.get(_TEXT + "change-id"))
         if region is None or region.kind != "deletion" or self._hidden():
             return
         blocks, region.blocks = region.blocks, []
         outer, self.deleting = self.deleting, self.deleting or region
+        place, flow.place = flow.place, None
+        leaves = [
+            leaf
+            for block in blocks
+            for leaf in (
+                self._list_blocks(block) if block.tag == _LIST else [(None, block)]
+            )
+        ]
         if not inside_paragraph:
-            for block in blocks:
+            for flow.place, block in leaves:
                 self._block(block, flow)
-        else:
-            for position, block in enumerate(blocks):
-                if position:
-                    flow.close_paragraph()
-                is_text = block.tag in (_P, _H)
-                if is_text and position in (0, len(blocks) - 1):
-                    if len(blocks) > 1 and not flow.runs:
-                        flow.tag = self._paragraph_tag(block)
-                    self._inline(block, flow)
-                else:
-                    if not position:
-                        flow.close_paragraph()
-                    self._block_inside_paragraph(block, flow)
+        elif len(leaves) == 1 and leaves[0][1].tag in (_P, _H):
+            self._inline(leaves[0][1], flow)
+        elif leaves:
+            self._split(leaves, flow)
+        flow.place = place
         self.deleting = outer
 
-    def _block_inside_paragraph(self, e: ET.Element, flow: _Flow) -> None:
-        floats, flow.floats = flow.floats, []
-        self._block(e, flow)
-        flow.floats = floats + flow.floats
+    def _split(
+        self, leaves: List[Tuple[Optional[_Place], ET.Element]], flow: _Flow
+    ) -> None:
+        own, own_tag, at_start = flow.at, flow.tag, not flow.has_text()
+        for position, (place, block) in enumerate(leaves):
+            is_text = block.tag in (_P, _H)
+            if position or not is_text:
+                flow.close_paragraph(keep_empty=bool(position))
+            if not is_text:
+                floats, flow.floats, flow.place = flow.floats, [], place
+                self._block(block, flow)
+                flow.floats = floats + flow.floats
+                flow.at, flow.tag = own, own_tag
+                continue
+            if position or at_start:
+                flow.at, flow.tag = place, self._paragraph_tag(block)
+            if position == len(leaves) - 1 and position and at_start:
+                # The remaining paragraph can have the first one's style and
+                # list level; the original ones are with the deleted text.
+                known = place is not None or "".join(block.itertext()).strip()
+                if self.changes == "reject" and known:
+                    if own is not None:
+                        own.new = False
+                else:
+                    flow.at, flow.tag = own, own_tag
+            self._inline(block, flow)
 
     # text
     def _spend(self, characters: int) -> None:
@@ -486,10 +672,10 @@ class _Converter:
     def _write(self, flow: _Flow, markup: str, own_format: bool = False) -> None:
         """Add markup (already escaped) to the current paragraph."""
         self._spend(len(markup))
-        run_format = (
-            (False, False, None) if own_format else (*self.format, self._region())
-        )
-        flow.runs.append((run_format, markup))
+        region = None if own_format else self._region()
+        if region is not None:  # written with every run, see _render_runs()
+            self._spend(len(region.author) + len(region.date))
+        flow.runs.append(((_PLAIN if own_format else self.format, region), markup))
 
     def _characters(self, text: Optional[str], flow: _Flow) -> None:
         if text and not self._hidden():
@@ -531,11 +717,13 @@ class _Converter:
         elif tag.startswith(_DRAW) or tag in _BLOCKS:
             # A text box, a shape, or a group of them: after the paragraph.
             inner = _Flow()
+            outer, self.format = self.format, _PLAIN
             self._block(e, inner)
             inner.end()
+            self.format = outer
             flow.floats.extend(inner.blocks)
         else:
-            foreign = not tag.startswith(_TEXT)
+            foreign = not tag.startswith(_TEXT) or tag == _TEXT + "number"
             if foreign:
                 self._characters(" ", flow)
             self._inline(e, flow)
@@ -552,8 +740,8 @@ class _Converter:
         number = len(self.notes)
         self.notes.append("")
         self.in_note = True
-        outer, self.format = self.format, (False, False)
-        self.notes[number] = self._render(self._container(body))
+        outer, self.format = self.format, _PLAIN
+        self.notes[number] = self._render(self._container(body).blocks)
         self.format = outer
         self.in_note = False
         self._write(flow, f'<a epub:type="noteref" href="#n{number}">{number + 1}</a>')
@@ -597,7 +785,7 @@ class _Converter:
         return f"h{min(max(_int(e.get(_TEXT + 'outline-level'), 1), 1), 6)}"
 
     def _container(self, e: ET.Element) -> _Flow:
-        """The content of a cell, a list item or a note, on its own."""
+        """The content of a cell or a note, on its own."""
         flow = _Flow()
         self._children(e, flow)
         flow.end()
@@ -612,6 +800,7 @@ class _Converter:
     def _stray(self, text: Optional[str], flow: _Flow) -> None:
         """Text directly in an element that should only hold blocks."""
         if text and text.strip():
+            flow.begin()
             self._characters(text, flow)
             flow.end()
 
@@ -631,18 +820,23 @@ class _Converter:
             hidden = self._hidden()
             if flow.pending and not hidden:
                 flow.end()
-            count = len(flow.blocks)
             if tag == _LIST:
                 self._list(e, flow)
-            else:
-                self._table(e, flow)
-            if hidden and self._hidden():
-                del flow.blocks[count:]  # all of it was inserted, and is rejected
+                return
+            blocks = self._table(e)
+            # One that was inserted as a whole is left out when rejected.
+            if not (hidden and self._hidden()):
+                flow.end()
+                for block in blocks:
+                    flow.add(block, flow.place)
+        elif tag == _TEXT + "number":
+            self.label = "".join(e.itertext()).strip()
         elif tag in (
             _OFFICE + "annotation",
             _OFFICE + "annotation-end",
             _TEXT + "note",
         ):
+            flow.begin()
             self._inline_child(e, flow)
             flow.end()
         else:
@@ -651,106 +845,109 @@ class _Converter:
             self._children(e, flow)
 
     def _paragraph(self, e: ET.Element, flow: _Flow) -> None:
-        if not flow.pending:
-            flow.end()
-        if not flow.runs:
-            flow.tag = self._paragraph_tag(e)
+        flow.begin()
+        hidden = self._hidden()
+        if flow.has_text():  # the paragraph before goes on, in its own item
+            if flow.place is not None:
+                flow.place.new = False
+        else:
+            flow.tag, flow.at = self._paragraph_tag(e), flow.place
+        if self.label:
+            self._characters(self.label + " ", flow)
+            self.label = None
         self._inline(e, flow)
         if self._hidden():
             flow.pending = True
         else:
-            flow.end()
+            flow.end(keep_empty=not hidden)
 
-    def _list(
+    def _list(self, e: ET.Element, flow: _Flow) -> None:
+        outer = flow.place
+        for flow.place, block in self._list_blocks(e):
+            self._block(block, flow)
+        flow.place = outer
+
+    def _list_blocks(
         self,
         e: ET.Element,
-        flow: _Flow,
         level: int = 1,
         style: Optional[str] = None,
-        numbering: Optional[Dict[int, int]] = None,
+        chain: Optional[_Chain] = None,
         continued: bool = False,
-    ) -> None:
-        """A list, numbered as the document numbers it: a wrong clause number
-        is worse than none, so one that is not known becomes a bullet."""
+        above: Tuple[int, ...] = (),
+    ) -> Iterator[Tuple[Optional[_Place], ET.Element]]:
+        """The blocks of a list and of the lists in it, with their places."""
         style = e.get(_TEXT + "style-name") or style
         look = self.styles.level(style, level)
-        known = True
-        if numbering is None:  # the outermost level
-            previous = e.get(_TEXT + "continue-list")
-            if previous:
-                numbering = self.lists_by_id.get(previous)
-                known = numbering is not None
-            elif e.get(_TEXT + "continue-numbering") == "true":
-                numbering = self.lists_by_style.get(style or "")
-            continued = numbering is not None
-            numbering = {} if numbering is None else numbering
-            self.lists_by_style[style or ""] = numbering
-            if e.get(_XML_ID):
-                self.lists_by_id[e.get(_XML_ID)] = numbering
-        elif not continued and e.get(_TEXT + "continue-numbering") != "true":
-            numbering.pop(level, None)
-
-        # A list that goes on where the one before it stopped is one list.
-        last = flow.blocks[-1] if flow.blocks else None
-        block = (
-            last
-            if continued
-            and isinstance(last, _ListBlock)
-            and last.numbering is numbering
-            and last.level == level
-            else None
-        )
+        if chain is None:  # the outermost level
+            chain = self._chain(e, style or "")
+        elif (
+            not continued
+            and self.deleting is None
+            and e.get(_TEXT + "continue-numbering") != "true"
+        ):
+            chain.counts.pop(level, None)
         for item in e:
             if item.tag not in (_TEXT + "list-item", _TEXT + "list-header"):
-                self._block(item, flow)
+                yield None, item
                 continue
-            children = [c for c in item if c.tag != _TEXT + "number"]
-            has_text = any(c.tag != _LIST for c in children)
-            content = _Flow()
-            if has_text:
-                number = numbering.get(level, look.start - 1) + 1
-                restarted = item.get(_TEXT + "start-value")
-                if restarted is not None:
-                    number = _int(restarted, number)
-                deeper = {k: v for k, v in numbering.items() if k <= level}
-                numbering.clear()
-                numbering.update(deeper)
-            for child in children:
+            restart = item.get(_TEXT + "start-value")
+            place = _Place(
+                chain,
+                level,
+                look,
+                item.tag == _TEXT + "list-item",
+                None if restart is None else _int(restart, look.start),
+                self.deleting is None or self.changes == "reject",
+                above,
+            )
+            has_text = False
+            for child in item:
                 if child.tag == _LIST:
-                    target = content
-                    if not has_text and block is not None and block.items:
-                        target = block.items[-1]  # belongs under the item before
-                    self._list(child, target, level + 1, style, numbering, not has_text)
-                else:
-                    self._block(child, content)
-            content.end()
-            if not has_text:
-                flow.blocks.extend(content.blocks)
-                continue
-            if self._hidden() and not content.blocks:
-                continue  # a rejected item takes no number
-            kind = look.kind if known and item.tag == _TEXT + "list-item" else None
-            if kind is not None:
-                numbering[level] = number
-            if (
-                block is None
-                or block.kind != kind
-                or (kind is not None and number != block.start + len(block.items))
-            ):
-                block = _ListBlock(kind, number, numbering, level)
-                flow.blocks.append(block)
-            block.items.append(content)
+                    yield from self._list_blocks(
+                        child,
+                        level + 1,
+                        style,
+                        chain,
+                        not has_text,
+                        (*above, look.start),
+                    )
+                elif child.tag != _TEXT + "number":
+                    has_text = True
+                    yield place, child
 
-    def _table(self, e: ET.Element, flow: _Flow) -> None:
+    def _chain(self, e: ET.Element, style: str) -> _Chain:
+        """The counters an outermost list uses."""
+        identifier = e.get(_XML_ID)
+        previous = e.get(_TEXT + "continue-list")
+        chain = self.chains_by_id.get(previous or identifier or "")
+        if previous:
+            if chain is None:
+                chain = _Chain(known=previous in self.deleted_lists)
+                self.chains_by_id[previous] = chain
+        elif self.deleting is not None:
+            # LibreOffice does not save that it goes on from the list around it.
+            if chain is None:
+                chain = self.chains_by_style.get(style)
+        elif e.get(_TEXT + "continue-numbering") == "true":
+            chain = self.chains_by_style.get(style)
+        else:
+            chain = None
+        chain = chain or _Chain()
+        if identifier:
+            self.chains_by_id[identifier] = chain
+        if self.deleting is None or self.changes == "reject":
+            self.chains_by_style[style] = chain
+        return chain
+
+    def _table(self, e: ET.Element) -> List[object]:
         table = _Table([], [])
         self._rows(e, table, False)
-        if self.flat_tables:
-            for row in table.head + table.body:
-                cells = [" ".join(self._flat(cell.blocks)) for cell in row]
-                if any(cells):
-                    flow.blocks.append(_Paragraph("p", " | ".join(cells)))
-        elif table.head or table.body:
-            flow.blocks.append(table)
+        rows = table.head + table.body
+        if not self.flat_tables:
+            return [table] if rows else []
+        lines = ([" ".join(self._flat(cell.blocks)) for cell in row] for row in rows)
+        return [_Paragraph("p", " | ".join(cells)) for cells in lines if any(cells)]
 
     def _rows(self, e: ET.Element, table: _Table, in_head: bool) -> None:
         for child in e:
@@ -796,18 +993,20 @@ class _Converter:
             if isinstance(block, _Paragraph):
                 texts.append(block.html)
             elif isinstance(block, _ListBlock):
-                for item in block.items:
-                    texts.extend(self._flat(item.blocks))
+                for number, item in enumerate(block.items, block.start):
+                    item_texts = self._flat(item)
+                    if block.kind and item_texts:
+                        item_texts[0] = f"{_label(block.kind, number)} {item_texts[0]}"
+                    texts.extend(item_texts)
             elif isinstance(block, _Table):
                 for row in block.head + block.body:
                     for cell in row:
                         texts.extend(self._flat(cell.blocks))
         return texts
 
-    def _render(self, flow: _Flow, tight: bool = False) -> str:
+    def _render(self, texts: List[object], tight: bool = False) -> str:
         """``tight``: a lone paragraph is written without its <p>, which
         lets pandoc keep a list compact and a table a pipe table."""
-        texts = flow.blocks
         if tight and texts and isinstance(texts[0], _Paragraph) and texts[0].tag == "p":
             if all(isinstance(block, _ListBlock) for block in texts[1:]):
                 return texts[0].html + "".join(map(self._render_block, texts[1:]))
@@ -830,11 +1029,13 @@ class _Converter:
         return f"<table>{head}<tbody>{body}</tbody></table>"
 
     def _render_row(self, row: List[_Flow], tag: str) -> str:
-        cells = "".join(f"<{tag}>{self._render(c, tight=True)}</{tag}>" for c in row)
+        cells = "".join(
+            f"<{tag}>{self._render(c.blocks, tight=True)}</{tag}>" for c in row
+        )
         return f"<tr>{cells}</tr>"
 
     def document(self, body: ET.Element) -> str:
-        content = self._render(self._container(body))
+        content = self._render(self._container(body).blocks)
         notes = "".join(
             f'<aside epub:type="footnote" id="n{number}">{note}</aside>'
             for number, note in enumerate(self.notes)
@@ -864,7 +1065,9 @@ def _used_master_pages(content: ET.Element, styles: ET.Element) -> List[ET.Eleme
         for root in (styles, content)
         for style in root.iter(_STYLE + "style")
     }
-    names = ["Standard"] if "Standard" in pages else list(pages)[:1]
+    names = [_first_master_page(content, definitions)]
+    if names[0] not in pages:
+        names = ["Standard"] if "Standard" in pages else list(pages)[:1]
     seen = set()
     while used_styles:
         name = used_styles.pop()
@@ -882,12 +1085,36 @@ def _used_master_pages(content: ET.Element, styles: ET.Element) -> List[ET.Eleme
     return used
 
 
+def _first_master_page(
+    content: ET.Element, definitions: Dict[Optional[str], ET.Element]
+) -> Optional[str]:
+    """The page style the first paragraph or table asks for, if it does."""
+    stack = list(content.iterfind(f"{_OFFICE}body/{_OFFICE}text"))
+    while stack:
+        e = stack.pop()
+        if e.tag in _SKIPPED:
+            continue
+        if e.tag not in (_P, _H, _TABLE_TABLE):
+            stack.extend(reversed(e))
+            continue
+        name = e.get(_TEXT + "style-name") or e.get(_TABLE + "style-name")
+        for _ in range(20):  # styles can name each other in a circle
+            style = definitions.get(name)
+            if style is None:
+                return None
+            if style.get(_STYLE + "master-page-name"):
+                return style.get(_STYLE + "master-page-name")
+            name = style.get(_STYLE + "parent-style-name")
+        return None
+    return None
+
+
 def _headers_and_footers(content: ET.Element, styles: ET.Element) -> str:
     """``[Header] ...`` / ``[Footer] ...`` lines, as for ``.docx``."""
     from app.utils.document_loader import _is_page_number_only
 
     converter = _Converter(styles, _Styles(styles))
-    lines: List[str] = []
+    lines: Dict[str, None] = {}  # in order, each once
     for page in _used_master_pages(content, styles):
         for part in page:
             # header, header-left, header-first (in LibreOffice's namespace)
@@ -898,8 +1125,8 @@ def _headers_and_footers(content: ET.Element, styles: ET.Element) -> str:
                 continue
             text = converter.plain_text(part).strip()
             line = f"[{kind.capitalize()}] {text}"
-            if text and not _is_page_number_only(text) and line not in lines:
-                lines.append(line)
+            if text and not _is_page_number_only(text):
+                lines[line] = None
     return "\n".join(sorted(lines, key=lambda line: line.startswith("[Footer]")))
 
 
@@ -925,13 +1152,12 @@ def _pandoc(markup: str, output_format: str) -> str:
         "-RTS",
     ]
     try:
-        with _CONVERSIONS:
-            result = subprocess.run(
-                command,
-                input=markup.encode("utf-8"),
-                capture_output=True,
-                timeout=_PANDOC_TIMEOUT_SECONDS,
-            )
+        result = subprocess.run(
+            command,
+            input=markup.encode("utf-8"),
+            capture_output=True,
+            timeout=_PANDOC_TIMEOUT_SECONDS,
+        )
     except subprocess.TimeoutExpired:
         raise OdtError(_TOO_COMPLEX) from None
     except FileNotFoundError as e:
@@ -978,7 +1204,8 @@ class OdtLoader:
 
     def load(self) -> List[Document]:
         try:
-            text = self._text()
+            with _CONVERSIONS:
+                text = self._text()
         except RecursionError:
             raise OdtError(_TOO_COMPLEX) from None
         return [Document(page_content=text, metadata={"source": self.filepath})]
