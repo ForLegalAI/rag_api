@@ -62,7 +62,8 @@ def read(tmp_path):
         loader = OdtLoader(str(path), raw_text=raw_text, track_changes=mode, **options)
         (document,) = loader.load()
         assert document.metadata == {"source": str(path)}
-        return document.page_content
+        # Newer pandoc writes "- x" where older ones write "-   x".
+        return re.sub(r"(?m)^( *)- +", r"\1-   ", document.page_content)
 
     return _read
 
