@@ -8,6 +8,7 @@
 > - **Richer DOCX text extraction** — `.docx` files routed to `/text` are converted with [pandoc](https://pandoc.org/), preserving tracked changes, comments, and (optionally) headers/footers. Tables are written as compact pipe tables and the Markdown is cleaned of extraction noise, so a bilingual contract laid out as one long table no longer extracts at several times its content size. Configurable via `DOCX_TEXT_USE_PANDOC`, `DOCX_TEXT_TRACK_CHANGES`, `DOCX_TEXT_INCLUDE_HEADERS_FOOTERS`, `DOCX_TEXT_TABLE_STYLE`, `DOCX_TEXT_CLEANUP`, `DOCX_TEXT_STRIP_HEADING_ANCHORS` and `DOCX_TEXT_DROP_TOC`.
 > - **Email support** — `.eml` and `.msg` (Outlook) files are parsed, with sender/recipient/subject/date headers optionally prepended (`EMAIL_INCLUDE_HEADERS`). Bcc is never exposed.
 > - **`.rtf` support** added.
+> - **`.odt` support** (OpenDocument text): headings, lists, tables, notes, text boxes, tracked changes, comments and headers/footers, on `/text` and on the embedding routes. See [OpenDocument text](#opendocument-text-odt).
 > - **JSON Lines** (`.jsonl`, `.ndjson`) load as text, and `.msg` is also recognized by the `application/x-msg` alias some Windows clients send.
 > - **Legacy `.doc` is rejected** with a clear error asking the user to convert to `.docx` (the old binary format could not be loaded reliably).
 > - **Czech data-box messages (`.zfo`)** are read: the envelope (sender, recipient, reference numbers, delivery and acceptance times) written in Czech, then each attached file read as if uploaded on its own. See [Data-box messages](#data-box-messages-zfo).
@@ -43,12 +44,22 @@ The API will evolve over time to employ different querying/re-ranking methods, e
 
 **Page numbers in stored chunks.** Loaders number pages from 1; chunks stored by the embedding routes carry `metadata.page` numbered from **0**, as LangChain's `PyPDFLoader` does and LibreChat's file search assumes (it shows `page + 1`). `/text` pages stay 1-based, and `GET /documents/{id}/context` shows stored pages from 1 again (`# PAGE 1` for stored page 0). Files embedded before this change keep their 1-based pages (shown one page too high in LibreChat) until they are embedded again.
 
+## OpenDocument text (`.odt`)
+
+An `.odt` is read from its XML and converted with **pandoc**. On `/text` it gives the same kind of Markdown as a `.docx`, and the `DOCX_TEXT_*` settings below apply to it too; the embedding routes get the final text without comments, with one line per table row. Pandoc's own `.odt` reader is not used, because it leaves out table header rows, nested tables, dates and other fields, text boxes, deleted text and comments.
+
+- **Tracked changes** follow `DOCX_TEXT_TRACK_CHANGES`: `all` marks insertions and deletions with author and date and shows comments, `accept` gives the final text, `reject` the original.
+- **List numbers** are those of the document, also where a list goes on after other text or starts at another number. A nested level shows its own number under its parent (`1.` under `7.`, not `7.1.`), or under a bullet when it goes on after other text; a number that cannot be determined becomes a bullet. With `all`, the numbers are those of the final text and a deleted item has none. An item whose whole text was deleted can still take a number.
+- **Not read:** pictures and their descriptions, embedded objects (charts, formulas), link addresses, automatic heading numbers, and the mark of a paragraph break that was inserted or deleted without text. Text formatted as hidden is read like any other.
+- **Errors:** a damaged or password-protected file, and one too large or too complex (over 16 MiB or 500,000 elements of XML, or over a minute or 1 GB in pandoc), are answered with a 400 that says so. At most two `.odt` files are read at once; others wait. `DOCX_TEXT_USE_PANDOC=False` has no effect on `.odt`, which has no other reader.
+- `.ods`, `.odp` and `.ott` are not supported.
+
 ## Data-box messages (`.zfo`)
 
 A `.zfo` (or a file sent as `application/vnd.software602.filler.form-xml-zip`) exported from a Czech data box (ISDS) is read as:
 
 1. **The envelope**, in Czech: `# Datová zpráva: <subject>` (`# Doručenka: …` for a delivery receipt), then subject, sender and recipient with their data-box IDs, to whose hands, both sides' reference numbers (Č. j., Sp. zn.), when the message was delivered to the box and when it was accepted (`Doručeno: 14. 3. 2026 10:02 (2026-03-14), fikcí` / `, přihlášením`, in Prague time), status, personal delivery, legal authorization, message ID, the list of attachments (each noted if it was not read, and why), and for a receipt its events.
-2. **Each attached file**, main document first, read by the loader a standalone upload of it would get (PDFs and scans through Mistral OCR, `.docx` through pandoc on `/text`, …). The first part of each starts with `## Příloha N: <name>`; pages keep the attachment's own page numbers.
+2. **Each attached file**, main document first, read by the loader a standalone upload of it would get (PDFs and scans through Mistral OCR, `.docx` through pandoc on `/text`, `.odt`, …). The first part of each starts with `## Příloha N: <name>`; pages keep the attachment's own page numbers.
 
 Each part's metadata has `source` (the `.zfo`'s file name), `part` (`envelope` or `attachment`) and, for attachments, `attachment` (the file's name) and `page`. On the embedding routes every chunk of an attachment starts with one line giving its message (left out again in the full text from `GET /documents/{id}/context`), e.g. `[Datová zpráva: Rozsudek · Krajský soud v Praze · doručeno 14. 3. 2026 · příloha rozsudek.pdf, s. 2]`, because LibreChat's file search shows the model only the `.zfo`'s file name and the chunk text. `/text` never carries that line.
 

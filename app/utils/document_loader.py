@@ -15,6 +15,7 @@ import chardet
 from langchain_core.documents import Document
 
 from app.utils.errors import ReaderMisconfigured, ReaderUnavailable
+from app.utils.odt import ODT_EXTENSIONS, ODT_MEDIA_TYPE, OdtLoader
 from app.utils.zfo import ZFO_EXTENSIONS, ZFO_MEDIA_TYPE, ZfoLoader
 from app.utils.containers import strip_chunk_context_line
 from app.config import (
@@ -71,6 +72,7 @@ _BINARY_FILE_EXTENSIONS = (
     )
     | _IMAGE_EXTENSIONS
     | ZFO_EXTENSIONS
+    | ODT_EXTENSIONS
 )
 
 # ASiC signature containers (ZIP). Not read yet: a ZIP needs its own safety
@@ -255,6 +257,10 @@ def get_loader(
         # A Czech data-box message: the envelope, then its attached files, each
         # read by the loader a standalone upload of it would get.
         loader = ZfoLoader(filepath, filename, raw_text=raw_text)
+    elif file_ext in ODT_EXTENSIONS or (
+        content_type == ODT_MEDIA_TYPE and file_ext not in _BINARY_FILE_EXTENSIONS
+    ):
+        loader = OdtLoader(filepath, raw_text=raw_text)
     elif file_ext == "pdf" or file_content_type == "application/pdf":
         loader = SafePyPDFLoader(filepath)
     elif file_ext == "csv" or file_content_type == "text/csv":
