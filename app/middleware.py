@@ -51,7 +51,15 @@ def validate_jwt_settings() -> None:
             raise RuntimeError(f"{variable} must end with the name of a service.")
         if secret in owners:
             raise RuntimeError(f"{variable} must differ from {owners[secret]}.")
-        if len(secret.encode("utf-8", "surrogateescape")) < _MIN_TEXT_SECRET_BYTES:
+        # docker's --env-file keeps quotes and trailing spaces, which would
+        # silently become part of the key.
+        if secret != secret.strip() or secret[0] == secret[-1] in "\"'":
+            raise RuntimeError(f"{variable} must not have quotes or spaces around it.")
+        try:
+            length = len(secret.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise RuntimeError(f"{variable} must be valid UTF-8.") from None
+        if length < _MIN_TEXT_SECRET_BYTES:
             raise RuntimeError(
                 f"{variable} must be at least {_MIN_TEXT_SECRET_BYTES} bytes long."
             )
@@ -69,15 +77,13 @@ def _is_text_route(request: Request) -> bool:
     return request.method == "POST" and request.scope["path"] == "/text"
 
 
-def _verify_text_token(token: str, jwt_secret: str) -> dict:
+def _verify_text_token(token: str) -> dict:
     """The claims of a token signed with one of the text-only keys.
 
     Stricter than for JWT_SECRET: ``exp`` and a non-empty ``id`` are required.
     Raises ``InvalidSignatureError`` when none of the keys signed it.
     """
     for service, secret in _text_secrets().items():
-        if secret == jwt_secret:
-            continue  # refused at startup; never let it blur the two kinds
         try:
             payload = jwt.decode(
                 token, secret, algorithms=["HS256"], options={"require": ["exp"]}
@@ -124,7 +130,7 @@ async def security_middleware(request: Request, call_next):
         except InvalidSignatureError:
             if not _is_text_route(request):
                 raise
-            payload = _verify_text_token(token, jwt_secret)
+            payload = _verify_text_token(token)
             exp_timestamp = None  # required and checked there
         else:
             exp_timestamp = payload.get("exp")

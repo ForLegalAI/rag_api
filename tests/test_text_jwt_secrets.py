@@ -6,6 +6,7 @@ import hmac
 import io
 import json
 import logging
+import os
 import time
 from types import SimpleNamespace
 
@@ -14,7 +15,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
-from app import middleware
 from app.middleware import _is_text_route, validate_jwt_settings
 from main import app
 from tests.test_main import override_vector_store  # noqa: F401 (autouse fixture)
@@ -28,6 +28,9 @@ client = TestClient(app, follow_redirects=False)
 
 @pytest.fixture(autouse=True)
 def secrets(monkeypatch):
+    for name in list(os.environ):  # e.g. from a developer's .env
+        if name.startswith("TEXT_JWT_SECRET"):
+            monkeypatch.delenv(name)
     monkeypatch.setenv("JWT_SECRET", MAIN)
     monkeypatch.setenv("TEXT_JWT_SECRET_OUTLOOK", OUTLOOK)
     monkeypatch.setenv("TEXT_JWT_SECRET_KB", KB)
@@ -203,12 +206,21 @@ def test_valid_settings_start(monkeypatch):
     "variables, message",
     [
         ({"JWT_SECRET": ""}, "JWT_SECRET is not"),
-        ({"TEXT_JWT_SECRET_KB": MAIN}, "TEXT_JWT_SECRET_KB must differ from JWT_SECRET"),
+        (
+            {"TEXT_JWT_SECRET_KB": MAIN},
+            "TEXT_JWT_SECRET_KB must differ from JWT_SECRET",
+        ),
         (
             {"TEXT_JWT_SECRET_KB": OUTLOOK},
             "TEXT_JWT_SECRET_OUTLOOK must differ from TEXT_JWT_SECRET_KB",
         ),
         ({"TEXT_JWT_SECRET_KB": "k" * 31}, "TEXT_JWT_SECRET_KB must be at least 32"),
+        ({"TEXT_JWT_SECRET_KB": f'"{KB}"'}, "TEXT_JWT_SECRET_KB must not have quotes"),
+        ({"TEXT_JWT_SECRET_KB": KB + " "}, "TEXT_JWT_SECRET_KB must not have quotes"),
+        (
+            {"TEXT_JWT_SECRET_KB": "\udcff" * 40},
+            "TEXT_JWT_SECRET_KB must be valid UTF-8",
+        ),
         ({"TEXT_JWT_SECRET_": "n" * 32}, "name of a service"),
         ({"TEXT_JWT_SECRET": "n" * 32}, "name the service"),
     ],
@@ -231,11 +243,3 @@ async def test_the_service_checks_the_keys_before_anything_else(monkeypatch):
     with pytest.raises(RuntimeError, match="must differ"):
         async with main.lifespan(app):
             pass
-
-
-def test_a_text_key_equal_to_the_main_key_gains_nothing(monkeypatch):
-    """Even past the startup check, it is not read as a text key."""
-    monkeypatch.setenv("TEXT_JWT_SECRET_KB", MAIN)
-    token = bearer(MAIN)["Authorization"].split(" ")[1]
-    with pytest.raises(jwt.InvalidSignatureError):
-        middleware._verify_text_token(token, MAIN)
