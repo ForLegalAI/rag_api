@@ -330,11 +330,11 @@ def _make_unique_temp_path(user_id: str, filename: str) -> Optional[str]:
     # Validate the raw filename to reject traversal attempts
     if validate_file_path(RAG_UPLOAD_DIR, os.path.join(user_id, filename)) is None:
         return None
-    # unique_name is stem + "_" + [0-9a-f]{32} + suffix — no path separators,
-    # so it cannot escape the directory validated above.
     p = Path(filename)
     unique_name = f"{p.stem}_{uuid.uuid4().hex}{p.suffix}"
-    return str(Path(RAG_UPLOAD_DIR, user_id, unique_name).resolve())
+    # Validated again: the raw filename may have led back into the upload
+    # directory from a user_id outside it ("..", "uploads/x.txt").
+    return validate_file_path(RAG_UPLOAD_DIR, os.path.join(user_id, unique_name))
 
 
 async def load_file_content(
