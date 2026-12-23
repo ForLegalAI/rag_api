@@ -412,6 +412,8 @@ def test_nested_deletions_that_name_themselves_end(read):
 def numbered(text):
     """The first list items of the file, without marks and blank lines."""
     text = re.sub(r"\[([^\[\]]*)\]\{\.(\w)\w+ [^}]*\}", r"\1 (\2)", text)
+    # Under the narrower bullet of newer pandoc the third level stands at 6.
+    text = re.sub(r"(?m)^ {6}(?=\S)", " " * 8, text)
     lines = [line for line in text.split("\n") if line.strip()]
     return lines[1 : next(i for i, line in enumerate(lines) if "čtyři jedna" in line)]
 
