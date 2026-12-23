@@ -64,6 +64,7 @@ _SIGNED_DATA = bytes.fromhex("2a864886f70d010702")
 _EXTENSION_FOR = {
     "application/pdf": ".pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.oasis.opendocument.text": ".odt",
     "application/rtf": ".rtf",
     "text/rtf": ".rtf",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
