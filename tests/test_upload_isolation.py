@@ -58,6 +58,13 @@ class TestMakeUniqueTempPath:
         result = _make_unique_temp_path("user1", malicious_filename)
         assert result is None
 
+    def test_rejects_user_id_outside_the_upload_dir(self, monkeypatch, tmp_path):
+        """The user id comes from a token or the form; a filename that names the
+        upload directory again must not make up for one that leaves it."""
+        uploads = tmp_path / "uploads"
+        monkeypatch.setattr("app.routes.document_routes.RAG_UPLOAD_DIR", str(uploads))
+        assert _make_unique_temp_path("..", "uploads/x.txt") is None
+
 
 class TestGenerateDigest:
     """Ensure generate_digest is correct for all inputs."""
