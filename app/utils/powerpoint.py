@@ -12,6 +12,7 @@ import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from decimal import InvalidOperation
+from itertools import groupby
 from typing import Dict, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 from langchain_core.documents import Document
@@ -120,35 +121,47 @@ def _choice(e: ET.Element) -> List[ET.Element]:
 
 
 def _paragraph_text(p: ET.Element) -> str:
-    parts = []
+    parts: List[Tuple[bool, str]] = []  # struck through, text
     for item in _choice(p):
         name = local(item.tag)
         if name == "br":
-            parts.append("\n")
+            parts.append((False, "\n"))
         elif name in ("r", "fld"):
             parts.append(_run(item))
         elif name not in ("pPr", "endParaRPr"):
             try:
-                parts.append(_formula(item))
+                parts.append((False, _formula(item)))
             except _UnknownFormula:
-                parts.append("[a formula is not read]")
-    return clean("".join(parts).replace("~~~~", ""))
+                parts.append((False, "[a formula is not read]"))
+    texts = []
+    for struck, group in groupby(parts, key=lambda part: part[0]):
+        text = "".join(text for _, text in group)
+        texts.append(f"~~{text}~~" if struck and text.strip() else text)
+    return clean("".join(texts))
 
 
-def _run(run: ET.Element) -> str:
+def _run(run: ET.Element) -> Tuple[bool, str]:
     t, style = child(run, "t"), child(run, "rPr")
     text = (t.text or "") if t is not None else ""
-    if not text.strip() or style is None:
-        return text
-    if integer(style.get("baseline")) > 0 and text[:1].isdigit():
+    if style is None:
+        return False, text
+    raised = style.get("baseline", "0")  # 30000, in Strict files 30%
+    if text[:1].isdigit() and "-" not in raised and raised.strip("0.%"):
         text = f"^{text}"  # 1000 with a footnote 1 is not 10001
-    if style.get("strike", "noStrike") != "noStrike":
-        text = f"~~{text}~~"
-    return text
+    return style.get("strike", "noStrike") != "noStrike", text
 
 
 class _UnknownFormula(Exception):
     """A formula with a part that would not read as what it means."""
+
+
+def _setting(e: ET.Element, name: str, default: str) -> str:
+    """A property of a part of a formula: ``dPr/begChr/@val``."""
+    for item in children(e, f"{local(e.tag)}Pr"):
+        if local(item.tag) == name:
+            values = [v for key, v in item.attrib.items() if local(key) == "val"]
+            return values[0] if values else ""
+    return default
 
 
 def _formula(e: ET.Element) -> str:
@@ -162,7 +175,9 @@ def _formula(e: ET.Element) -> str:
     if name == "t":
         return e.text or ""
     if name == "f":
-        return f"({part('num')})/({part('den')})"
+        if _setting(e, "type", "bar") == "noBar":  # one above the other
+            raise _UnknownFormula(name)
+        return f" ({part('num')})/({part('den')})"  # 2 (1)/(2) can be 2½
     if name in ("sSup", "sSub", "sSubSup"):
         below = f"_({part('sub')})" if name != "sSup" else ""
         above = f"^({part('sup')})" if name != "sSub" else ""
@@ -171,7 +186,9 @@ def _formula(e: ET.Element) -> str:
         degree = part("deg")
         return f"√{f'[{degree}]' if degree else ''}({part('e')})"
     if name == "d":
-        return f"({', '.join(_formula(i) for i in e if local(i.tag) == 'e')})"
+        inside = [_formula(i) for i in e if local(i.tag) == "e"]
+        text = _setting(e, "sepChr", "|").join(inside)
+        return f"{_setting(e, 'begChr', '(')}{text}{_setting(e, 'endChr', ')')}"
     if name in ("m", "oMathPara", "oMath", "r", "e", "num", "den", "sub", "sup", "deg"):
         inside = [i for i in e if not local(i.tag).endswith("Pr")]
         return "".join(_formula(i) for i in inside)
@@ -181,13 +198,24 @@ def _formula(e: ET.Element) -> str:
 _BULLETS = frozenset({"buNone", "buChar", "buAutoNum", "buBlip"})
 
 
-def _bullet(sources: Sequence[Optional[ET.Element]]) -> Optional[ET.Element]:
-    """The bullet of a paragraph: what the nearest of its styles says."""
-    for source in sources:
-        for item in source if source is not None else ():
-            if local(item.tag) in _BULLETS:
-                return None if local(item.tag) == "buNone" else item
+def _own_bullet(properties: Optional[ET.Element]) -> Optional[ET.Element]:
+    for item in properties if properties is not None else ():
+        if local(item.tag) in _BULLETS:
+            return item
     return None
+
+
+def _style(e: Optional[ET.Element]) -> Dict[str, ET.Element]:
+    """The bullets of a list style, by ``lvl1pPr`` to ``lvl9pPr``.
+
+    Looked up once: a style is asked for each of the paragraphs under it.
+    """
+    levels: Dict[str, ET.Element] = {}
+    for item in e if e is not None else ():
+        bullet = _own_bullet(item)
+        if bullet is not None:
+            levels.setdefault(local(item.tag), bullet)
+    return levels
 
 
 _NUMBERS = re.compile(
@@ -225,13 +253,13 @@ def _number(kind: str, value: int) -> str:
     return f"{text})" if kind.endswith("ParenR") else f"{text}."
 
 
-def _lines(body: Optional[ET.Element], styles: Sequence[ET.Element] = ()) -> List[str]:
+def _lines(
+    body: Optional[ET.Element], styles: Sequence[Dict[str, ET.Element]] = ()
+) -> List[str]:
     """The paragraphs of a text body; ``styles`` are those it inherits."""
     if body is None:
         return []
-    sources = [
-        style for style in (child(body, "lstStyle"), *styles) if style is not None
-    ]
+    sources = [_style(child(body, "lstStyle")), *styles]
     lines: List[str] = []
     counts: Dict[int, Tuple[str, int]] = {}  # level -> kind of list, last number
     for p in body:
@@ -242,7 +270,11 @@ def _lines(body: Optional[ET.Element], styles: Sequence[ET.Element] = ()) -> Lis
         level = integer(own.get("lvl")) if own is not None else 0
         level = min(max(level, 0), 8)
         name = f"lvl{level + 1}pPr"
-        bullet = _bullet([own, *(child(source, name) for source in sources)])
+        bullet = _own_bullet(own)
+        for source in sources:  # the nearest one that says anything
+            bullet = source.get(name) if bullet is None else bullet
+        if bullet is not None and local(bullet.tag) == "buNone":
+            bullet = None
         counts = {at: count for at, count in counts.items() if at <= level}
         marker = ""
         if bullet is None or local(bullet.tag) != "buAutoNum":
@@ -281,13 +313,13 @@ class _Model(NamedTuple):
 
     box: Optional[_Box]
     text: str
-    style: Optional[ET.Element]
+    style: Dict[str, ET.Element]
 
 
 class _Template(NamedTuple):
     by_index: Dict[str, _Model]
     by_kind: Dict[str, _Model]
-    body_style: Optional[ET.Element] = None
+    body_style: Dict[str, ET.Element] = {}
 
 
 _NOTHING = _Template({}, {})
@@ -412,6 +444,7 @@ def _points(
             text = clean((v.text or "") if v is not None else "")
             if numeric:
                 text = _value(text, e.get("formatCode") or code, date1904)
+            budget.take("chars", len(text))
             levels[-1][integer(e.get("idx"))] = text
     levels = [level for level in levels if level]
     if not levels:
@@ -451,7 +484,7 @@ def _chart(root: ET.Element, budget: Budget) -> List[str]:
             axes.append(_title(e))
         if name == "ser":
             found.append((e, hidden))
-        else:
+        elif name != "title":  # read above
             hidden = hidden or name == "extLst"  # series the author filtered out
             waiting += [(item, hidden) for item in reversed(e)]
     for ser, hidden in found:
@@ -484,14 +517,14 @@ def _chart(root: ET.Element, budget: Budget) -> List[str]:
     tables = []
     shared = [labels for _, labels, _, _ in series if labels]
     if all(labels == shared[0] for labels in shared) and not any(s[3] for s in series):
-        labels = shared[0] if shared else {}
+        labels = shared[0] if shared else None
         rows = [["", *(in_cell(name) for name, *_ in series)]]
         places = sorted({at for _, _, values, _ in series for at in values})
         budget.take("chars", len(places) * len(series))  # before it is laid out
         for at in places:
             rows.append(
                 [
-                    in_cell(labels.get(at, str(at + 1))),
+                    in_cell(_name(labels, at)),
                     *(in_cell(values.get(at, "")) for _, _, values, _ in series),
                 ]
             )
@@ -500,7 +533,7 @@ def _chart(root: ET.Element, budget: Budget) -> List[str]:
         for name, labels, values, sizes in series:
             rows = [["x", in_cell(name), *(["size"] if sizes else [])]]
             for at in sorted(values):
-                row = [labels.get(at, str(at + 1)), values[at]]
+                row = [_name(labels, at), values[at]]
                 rows.append(
                     [in_cell(t) for t in row + [sizes.get(at, "")] * bool(sizes)]
                 )
@@ -508,25 +541,58 @@ def _chart(root: ET.Element, budget: Budget) -> List[str]:
     return [heading, *tables]
 
 
+def _name(labels: Optional[Dict[int, str]], at: int) -> str:
+    """What a point is called; its position only where none has a name."""
+    return labels.get(at, "") if labels else str(at + 1)
+
+
 def _title(e: ET.Element) -> str:
     """The title of a chart or an axis, in one line."""
     title = child(e, "title")
-    if title is None:
-        return ""
-    lines = [_paragraph_text(p) for p in title.iter() if local(p.tag) == "p"]
+    return _in_line(title) if title is not None else ""
+
+
+def _in_line(tx: ET.Element) -> str:
+    """A text typed in a chart, or else that of the cell it is linked to."""
+    lines = [_paragraph_text(p) for p in tx.iter() if local(p.tag) == "p"]
+    if not any(lines):
+        points = [child(pt, "v") for pt in tx.iter() if local(pt.tag) == "pt"]
+        lines = [clean(v.text or "") for v in points if v is not None]
     return " ".join(" ".join(lines).split())
 
 
+# Fields of a label that repeat what the table says already.
+_REPEATING_FIELDS = frozenset(
+    {"VALUE", "SERIESNAME", "CATEGORYNAME", "XVALUE", "YVALUE", "PERCENTAGE"}
+    | {"BUBBLESIZE"}
+)
+
+
 def _own_labels(ser: ET.Element) -> Dict[int, str]:
-    """The texts typed at single points of a series, by position."""
-    labels = {}
+    """What single points of a series are labelled with, by position."""
+    cells: Dict[int, str] = {}  # labels taken from a range of cells
+    for extension in children(ser, "extLst"):
+        for area in extension:
+            for pt in children(area, "dlblRangeCache"):
+                v = child(pt, "v")
+                if local(pt.tag) == "pt" and v is not None and v.text:
+                    cells[integer(pt.get("idx"))] = " ".join(v.text.split())
+    labels = dict(cells)
     for label in children(ser, "dLbls"):
-        at, tx = child(label, "idx"), child(label, "tx")
-        if local(label.tag) == "dLbl" and at is not None and tx is not None:
-            lines = [_paragraph_text(p) for p in tx.iter() if local(p.tag) == "p"]
-            text = " ".join(" ".join(lines).split())
-            if text:
-                labels[integer(at.get("val"))] = text
+        idx, tx = child(label, "idx"), child(label, "tx")
+        if local(label.tag) != "dLbl" or idx is None or tx is None:
+            continue
+        at = integer(idx.get("val"))
+        for field in tx.iter():
+            kind = field.get("type") if local(field.tag) == "fld" else None
+            t = child(field, "t") if kind else None
+            if t is not None and kind == "CELLRANGE":
+                t.text = cells.get(at, "")
+            elif t is not None and kind in _REPEATING_FIELDS:
+                t.text = ""
+        text = _in_line(tx).strip(" ;,")
+        if text:
+            labels[at] = text
     return labels
 
 
@@ -604,15 +670,13 @@ class _Slide(NamedTuple):
         heading = text = self.heading(longest)
         started, prefix, joined = False, None, ""
         for block in blocks:
-            label, units = _units(block, size - len(heading) - 2)
+            units = _units(block, size - len(heading) - 2)
             whole = len(heading) + 2 + len(block) <= size
-            for at, (join, unit) in enumerate(units):
+            for at, (join, unit, start) in enumerate(units):
                 needed = len(join) + len(block if at == 0 and whole else unit)
                 if started and len(text) + needed > size:
                     yield _Chunk(text, prefix, joined)
-                    text = heading + "\n\n"
-                    if at and label:
-                        text += label + "\n"
+                    text = f"{heading}\n\n{start}"
                     prefix, joined = len(text), join
                     text += unit
                 else:
@@ -621,30 +685,68 @@ class _Slide(NamedTuple):
         yield _Chunk(text, prefix, joined)
 
 
-def _units(block: str, size: int) -> Tuple[str, List[Tuple[str, str]]]:
-    """What to repeat when a block goes on in another chunk, and its lines,
-    each with what stands before it."""
+class _Unit(NamedTuple):
+    """A piece of a block that is not cut any more."""
+
+    join: str  # what stands before it
+    text: str
+    start: str = ""  # what to repeat before it at the start of a chunk
+
+
+def _units(block: str, size: int) -> List[_Unit]:
     lines = block.split("\n")
-    count = int(lines[0] in (_NOTES, _UNSEEN))
+    count, is_table = int(lines[0] in (_NOTES, _UNSEEN)), False
     if block.startswith("| ") and len(lines) > 1 and lines[1].startswith("|---"):
-        count = 2
+        count, is_table = 2, True
     label = "\n".join(lines[:count])
     if len(label) > size // 3:
         label, count = "", 0
-    size = max(size - len(label) - 1, _MIN_PIECE)
+    start = f"{label}\n" if label else ""
+    size = max(size - len(start), _MIN_PIECE)
     units = []
     for line in lines[count:]:
-        join, at = "\n", 0
-        while len(line) - at > size:  # cut between words
-            end = line.rfind(" ", at + size // 2, at + size)
-            cut = end if end > at else at + size
-            units.append((join, line[at:cut]))
-            join, at = (" ", cut + 1) if end > at else ("", cut)
-        units.append((join, line[at:]))
+        if len(line) <= size:
+            units.append(_Unit("\n", line, start))
+        elif is_table and label:
+            units += _cut_row(line, size, start)
+        else:
+            units += [_Unit(join, text, start) for join, text in _cut(line, size)]
     if label:
-        first = f"{label}\n{units[0][1]}" if units else label
-        units = [("", first), *units[1:]]
-    return label, [("\n\n", units[0][1]), *units[1:]]
+        units = [_Unit("", start + units[0].text if units else label), *units[1:]]
+    return [_Unit("\n\n", units[0].text), *units[1:]]
+
+
+def _cut(line: str, size: int) -> Iterator[Tuple[str, str]]:
+    """A long line cut between words, each piece with what stood before it."""
+    join, at = "\n", 0
+    while len(line) - at > size:
+        end = line.rfind(" ", at + size // 2, at + size)
+        cut = end if end > at else at + size
+        if line[cut - 1] == "\\":  # of an escaped bar
+            cut -= 1
+            end = at
+        yield join, line[at:cut]
+        join, at = (" ", cut + 1) if end > at else ("", cut)
+    yield join, line[at:]
+
+
+_BAR = re.compile(r"(?<!\\)\|")
+
+
+def _cut_row(line: str, size: int, start: str) -> Iterator[_Unit]:
+    """A long row of a table. What goes on in another chunk stays in its own
+    column, after the row's first cell; else nothing of the table is repeated."""
+    first = _BAR.split(line, maxsplit=2)[1].strip()
+    first = first if len(first) <= size // 6 else ""
+    longest = len(first) + 3 * len(_BAR.findall(line)) + 3
+    if longest > size // 2:
+        yield from (_Unit(join, text) for join, text in _cut(line, size))
+        return
+    bars = 0
+    for join, text in _cut(line, size - longest):
+        before = f"| {first} |" + "  |" * (bars - 2) + " " if bars > 1 else "| "
+        yield _Unit(join, text, start + (before if bars else ""))
+        bars += len(_BAR.findall(text))
 
 
 class _Pptx(Package):
@@ -695,7 +797,7 @@ class _Pptx(Package):
                     model = _Model(
                         _box(shape),
                         _plain(body),
-                        child(body, "lstStyle") if body is not None else None,
+                        _style(child(body, "lstStyle") if body is not None else None),
                     )
                     by_index.setdefault(placeholder.index, model)
                     by_kind.setdefault(_kind(placeholder), model)
@@ -703,7 +805,7 @@ class _Pptx(Package):
             self.templates[name] = _Template(
                 by_index,
                 by_kind,
-                child(styles, "bodyStyle") if styles is not None else None,
+                _style(child(styles, "bodyStyle") if styles is not None else None),
             )
         return self.templates[name]
 
@@ -868,7 +970,7 @@ class _SlideReader:
             ),
             self.master.by_kind.get(kind),
         ]
-        return [model or _Model(None, "", None) for model in found]
+        return [model or _Model(None, "", {}) for model in found]
 
     def _place(self, shape: ET.Element) -> Optional[_Box]:
         boxes = [_box(shape), *(m.box for m in self._models(_placeholder(shape)))]
@@ -956,9 +1058,9 @@ class _SlideReader:
             if name in ("nvGrpSpPr", "grpSpPr", "extLst"):  # of the group itself
                 return []
             return ["[an object on this slide is not read]"]
-        styles = [model.style for model in models if model.style is not None]
+        styles = [model.style for model in models]
         if placeholder and _kind(placeholder) == "body":
-            if self.master.body_style is not None and placeholder.kind != "subTitle":
+            if placeholder.kind != "subTitle":
                 styles.append(self.master.body_style)
         lines = _lines(child(shape, "txBody"), styles)
         return ["\n".join(lines)] if lines else []
@@ -987,7 +1089,11 @@ class _SlideReader:
         relation = self.relations.get(relation_id(e))
         if relation is None or relation.kind != "chart":
             return ["[a chart, its values are not read]"]
-        return _chart(self.pptx.tree(relation.target), self.pptx.budget)
+        blocks = _chart(self.pptx.tree(relation.target), self.pptx.budget)
+        relations = self.pptx.relations(relation.target).values()
+        if any(relation.kind == "chartUserShapes" for relation in relations):
+            blocks.append("[what is drawn into the chart is not read]")
+        return blocks
 
 
 def _read(filepath: str) -> List[_Slide]:

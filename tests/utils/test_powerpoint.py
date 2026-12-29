@@ -321,7 +321,7 @@ def test_a_formula_does_not_become_another_number():
             f"<m:sSup><m:sSupPr/><m:e>{r('1.05')}</m:e><m:sup>{r('2')}</m:sup></m:sSup>"
             f"{r('×')}<m:f><m:num>{r('1')}</m:num><m:den>{r('12')}</m:den></m:f></m:oMath>"
         )
-        == "Úrok = (1.05)^(2)×(1)/(12)"
+        == "Úrok = (1.05)^(2)× (1)/(12)"
     )
     assert (
         paragraph(f"<m:oMath><m:nary><m:e>{r('5')}</m:e></m:nary></m:oMath>")
@@ -329,9 +329,65 @@ def test_a_formula_does_not_become_another_number():
     )
 
 
-def test_a_footnote_mark_does_not_become_a_digit_of_the_amount():
-    raised = '<a:r><a:rPr baseline="30000"/><a:t>1</a:t></a:r>'
-    assert paragraph(f"<a:r><a:t>1000</a:t></a:r>{raised}") == "1000^1"
+def test_formulas_keep_their_brackets():
+    def d(marks, *parts):
+        inside = "".join(f"<m:e><m:r><m:t>{p}</m:t></m:r></m:e>" for p in parts)
+        return paragraph(
+            f"<m:oMath><m:d><m:dPr>{marks}</m:dPr>{inside}</m:d></m:oMath>"
+        )
+
+    assert d("", "a", "b") == "(a|b)"
+    bars = '<m:begChr m:val="|"/><m:endChr m:val="|"/>'
+    assert d(bars, "−5") == "|−5|"
+    interval = '<m:begChr m:val="["/><m:sepChr m:val=";"/><m:endChr m:val=")"/>'
+    assert d(interval, "0", "1") == "[0;1)"
+    stack = '<m:f><m:fPr><m:type m:val="noBar"/></m:fPr><m:num/><m:den/></m:f>'
+    assert paragraph(f"<m:oMath>{stack}</m:oMath>") == "[a formula is not read]"
+
+
+@pytest.mark.parametrize(
+    "baseline, expected",
+    [
+        ("30000", "1000^1"),
+        ("30%", "1000^1"),  # Strict Open XML
+        ("0", "10001"),
+        ("0%", "10001"),
+        ("-25%", "10001"),
+    ],
+)
+def test_a_footnote_mark_does_not_become_a_digit_of_the_amount(baseline, expected):
+    raised = f'<a:r><a:rPr baseline="{baseline}"/><a:t>1</a:t></a:r>'
+    assert paragraph(f"<a:r><a:t>1000</a:t></a:r>{raised}") == expected
+
+
+def test_struck_runs_are_one_and_typed_tildes_stay():
+    struck = '<a:r><a:rPr strike="sngStrike"/><a:t>{}</a:t></a:r>'
+    assert paragraph(struck.format("a ") + struck.format("b")) == "~~a b~~"
+    assert paragraph("<a:r><a:t>x ~~~~ y</a:t></a:r>") == "x ~~~~ y"
+
+
+def test_a_list_starts_again_under_the_next_point(text, new):
+    presentation, slide = new()
+    body = box(slide, "").text_frame._txBody
+    for p in list(body.p_lst):
+        body.remove(p)
+    for level, start in ((0, 4), (1, 1), (1, 1), (0, 4), (1, 1)):
+        body.append(
+            parse_xml(
+                f'<a:p {A}><a:pPr lvl="{level}"><a:buAutoNum type="arabicPeriod" '
+                f'startAt="{start}"/></a:pPr><a:r><a:t>x</a:t></a:r></a:p>'
+            )
+        )
+    assert text(presentation).split("\n\n")[1] == ("4. x\n  1. x\n  2. x\n5. x\n  1. x")
+
+
+def test_a_hidden_shape_in_a_group_is_marked(text, new):
+    presentation, slide = new()
+    group = slide.shapes.add_group_shape()
+    shape = group.shapes.add_textbox(0, 0, 9, 9)
+    shape.text_frame.text = "interní"
+    shape._element.nvSpPr.cNvPr.set("hidden", "1")
+    assert "[not visible on the slide]\ninterní" in text(presentation)
 
 
 def test_alternatives_give_the_one_that_can_be_read(text):
@@ -519,6 +575,100 @@ def test_a_chart_names_its_axes_labels_and_hidden_series():
     ]
 
 
+def label(at, inside):
+    return (
+        f'<c:dLbl><c:idx val="{at}"/><c:tx><c:rich><a:p>{inside}</a:p></c:rich></c:tx>'
+        "</c:dLbl>"
+    )
+
+
+def test_texts_a_chart_takes_from_cells():
+    linked = f"<c:title>{cache('tx', 'str', 'v mil. Kč')}</c:title>"
+    field = '<a:fld type="{0}"><a:t>[{0}]</a:t></a:fld>'
+    both = (
+        field.format("CELLRANGE") + "<a:r><a:t>; </a:t></a:r>" + field.format("VALUE")
+    )
+    points = "".join(
+        f'<c:pt idx="{at}"><c:v>{value}</c:v></c:pt>'
+        for at, value in ((0, "uznáno"), (2, "sporné"))
+    )
+    series = (
+        f"<c:ser><c:dLbls>{label(0, both)}{label(1, both)}</c:dLbls>"
+        f"{cache('val', 'num', 1, 2, 3)}<c:extLst><c:ext><c:datalabelsRange>"
+        f"<c:dlblRangeCache>{points}</c:dlblRangeCache></c:datalabelsRange></c:ext>"
+        "</c:extLst></c:ser>"
+    )
+    root = chart_xml(series, after=f"<c:valAx>{linked}</c:valAx>")
+    assert powerpoint._chart(root, powerpoint._Budget()) == [
+        "[chart; axes: v mil. Kč]",
+        "|  | 1 |\n|---|---|\n| 1 | 1 (uznáno) |\n| 2 | 2 |\n| 3 | 3 (sporné) |",
+    ]
+
+
+def test_a_category_without_a_name_gets_no_number():
+    names = (
+        '<c:cat><c:strCache><c:pt idx="0"><c:v>2023</c:v></c:pt></c:strCache></c:cat>'
+    )
+    root = chart_xml(f"<c:ser>{names}{cache('val', 'num', 5, 6)}</c:ser>")
+    table_ = powerpoint._chart(root, powerpoint._Budget())[1]
+    assert table_.endswith("| 2023 | 5 |\n|  | 6 |")
+
+
+def test_bubbles_and_formats_of_single_points():
+    y = '<c:yVal><c:numCache><c:pt idx="0" formatCode="0%"><c:v>0.5</c:v></c:pt></c:numCache></c:yVal>'
+    series = cache("xVal", "num", 3) + y + cache("bubbleSize", "num", 9)
+    root = chart_xml(f"<c:ser>{cache('tx', 'str', 'A')}{series}</c:ser>")
+    assert powerpoint._chart(root, powerpoint._Budget())[1].endswith("| 3 | 50% | 9 |")
+    # Without its own coordinates a point is called by its position.
+    root = chart_xml(f"<c:ser>{y}{cache('bubbleSize', 'num', 9)}</c:ser>")
+    assert powerpoint._chart(root, powerpoint._Budget())[1].endswith("| 1 | 50% | 9 |")
+
+
+@pytest.mark.parametrize(
+    "work",
+    [
+        lambda: ooxml.clean("a" + " " * 300_000 + "b"),
+        lambda: pytest.raises(ValueError, powerpoint.exact_number, "1" * 300_000 + "x"),
+    ],
+)
+def test_long_runs_of_one_character(work):
+    start = time.monotonic()
+    work()
+    assert time.monotonic() - start < 5  # it was hours
+
+
+def test_a_style_is_looked_up_once_for_all_paragraphs():
+    style = ooxml.ET.fromstring(
+        "<s>" + "<x/>" * 100_000 + "<lvl1pPr><buChar/></lvl1pPr></s>"
+    )
+    body = ooxml.ET.fromstring("<b>" + "<p><r><t>x</t></r></p>" * 20_000 + "</b>")
+    start = time.monotonic()
+    lines = powerpoint._lines(body, [powerpoint._style(style)])
+    assert lines == ["- x"] * 20_000
+    assert time.monotonic() - start < 10
+
+
+def test_formatted_values_count_before_they_pile_up(monkeypatch):
+    monkeypatch.setattr(powerpoint, "_MAX_CHARS", 10_000)
+    series = cache("val", "num", *range(100), code="0&quot;" + "x" * 900 + "&quot;")
+    with pytest.raises(PowerPointError, match="too large"):
+        powerpoint._points(chart_xml(series).find(".//{c}val"), powerpoint._Budget())
+
+
+def test_one_slide_shown_without_end(load, monkeypatch):
+    monkeypatch.setattr(ooxml.Budget, "parts", 500)
+
+    def repeat(name, content):
+        if name == "ppt/presentation.xml":
+            start = content.index(b"<p:sldId ")
+            one = content[start : content.index(b"/>", start) + 2]
+            content = content.replace(one, one * 1000)
+        return content
+
+    with pytest.raises(PowerPointError, match="too large"):
+        load(edited(deck(("A", "b")), repeat))
+
+
 def test_large_charts_take_no_more_than_their_share_of_time():
     names = chart_xml(
         f"<c:ser>{cache('cat', 'str', *range(40_000))}{cache('val', 'num', 1)}</c:ser>"
@@ -606,6 +756,25 @@ def test_a_long_slide_is_cut_into_parts_that_stand_alone(load, new):
     assert joined.count("dlouhá") == 900 and joined.count("slovo") == 600
 
 
+def test_a_row_longer_than_a_chunk_goes_on_in_its_own_column(load, new):
+    presentation, slide = new()
+    long = "slovo " * 700
+    rows = [["Věc", "Žalobce", "Žalovaný"], ["Pokuta", f"{long}a|b", "nabízí 5 000 Kč"]]
+    table(slide, rows)
+    chunks = load(presentation, raw_text=False)
+    assert len(chunks) > 3
+    for number, chunk in enumerate(chunks):
+        header, _, *body = chunk.page_content.split("\n\n")[1].split("\n")
+        assert header == "| Věc | Žalobce | Žalovaný |"
+        for line in body:
+            cells = [cell.strip() for cell in powerpoint._BAR.split(line)]
+            assert cells[1] == "Pokuta"
+            assert "slovo" not in "".join(cells[3:])
+            assert "nabízí" not in "".join(cells[:3])
+    whole = stored_and_joined(chunks)
+    assert f"| Pokuta | {long}a\\|b | nabízí 5 000 Kč |" in whole
+
+
 def test_the_whole_text_from_stored_chunks(load):
     chunks = load(deck(("A", "x " * 2000), ("B", "y")), raw_text=False)
     for chunk in chunks:
@@ -648,8 +817,8 @@ def test_joined_chunks_are_the_text_again():
                 kind = rng.choice(["text", "table", "notes", "bars"])
                 lines = [words(rng.choice([5, 400])) for _ in range(rng.randint(1, 30))]
                 if kind == "table":
-                    lines = [f"| {words(9)} | 1 |" for _ in lines]
-                    lines.insert(1, "|---|---|")
+                    lines = [f"| {words(9)} | {words(300)} | 1 |" for _ in lines]
+                    lines.insert(1, "|---|---|---|")
                 elif kind == "notes":
                     lines.insert(0, powerpoint._NOTES)
                 elif kind == "bars":

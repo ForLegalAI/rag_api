@@ -10,6 +10,7 @@ other namespaces for the same elements.
 import io
 import posixpath
 import re
+import traceback
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -34,6 +35,7 @@ class Budget:
 
     elements: int
     part_bytes: int
+    parts: int = 100_000  # opened, some of them again and again
 
     def damaged(self) -> ValueError:
         raise NotImplementedError
@@ -74,7 +76,14 @@ def reading(budget: Budget) -> Iterator[None]:
     except (ArithmeticError, ValueError) as e:  # a number nobody expects
         if isinstance(e, type(budget.damaged())):
             raise
-        logger.warning("Office file with an unexpected value: %s", type(e).__name__)
+        # Where, but not the message: it can quote the document.
+        at = traceback.extract_tb(e.__traceback__)[-1]
+        logger.warning(
+            "Office file with an unexpected value | %s in %s, line %s",
+            type(e).__name__,
+            at.name,
+            at.lineno,
+        )
         raise budget.damaged() from None
 
 
@@ -167,6 +176,7 @@ class Package:
         found = self.names.get(name.lower())
         if found is None:
             raise self.budget.damaged()
+        self.budget.take("parts")
         return Part(self.archive.open(found), self.budget, limit)
 
     def tree(self, name: str) -> ET.Element:
@@ -241,11 +251,13 @@ def integer(value: Optional[str], default: int = 0) -> int:
 
 # --- text -----------------------------------------------------------------------------
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
-_LINE_END = re.compile(r"[ \t]*(?:\r\n?|\n)[ \t]*")
+_LINE_END = re.compile(r"\r\n?|\n")
 
 
 def clean(text: str) -> str:
-    return _LINE_END.sub("\n", _CONTROL.sub("", text)).strip()
+    # Spaces are not left to the expression: a long run takes it forever.
+    lines = _LINE_END.split(_CONTROL.sub("", text))
+    return "\n".join(line.strip(" \t") for line in lines).strip()
 
 
 def in_cell(text: str) -> str:

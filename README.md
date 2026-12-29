@@ -70,11 +70,11 @@ Each sheet is one Markdown table under `## <sheet name>`, so that every value st
 
 Each slide is one part under `## Slide 7: <title>`. Its number is the page: `pages=true` returns it, and a citation in LibreChat points at the slide.
 
-- **Read:** texts with their bullets, levels and list numbers, tables (Markdown; a merged cell is repeated if its text has no digit or is a year in the header, so that no amount counts twice), the values of charts with the names of their axes, SmartArt as an outline, comments (`[comment Novák: …]`). Struck-through text is written `~~so~~`, a raised footnote mark `1000^1`, a formula in one line. Shapes are read from top to bottom, those side by side from left to right.
+- **Read:** texts with their bullets, levels and list numbers, tables (Markdown; the text of a cell merged over rows, or over columns of the header, is repeated unless it has a digit, so that no amount counts twice; a year in the header is), the values of charts with the names of their axes, SmartArt as an outline, comments (`[comment Novák: …]`). Struck-through text is written `~~so~~`, a raised footnote mark `1000^1`, a formula in one line. Shapes are read from top to bottom, those side by side from left to right.
 - **Speaker notes are included**, under `[speaker notes]`. They are often meant for the speaker only, and whoever can query the file can read them. Hidden slides are marked `(hidden slide)`, shapes that are hidden or beside the slide `[not visible on the slide]`.
 - **Left out:** the prompts of placeholders nobody filled in ("Click to add title", also in Czech and Slovak), slide numbers, automatic dates, and what stands only on the layout or master. A footer or typed date is given once, on the first slide that has it.
-- **Not read:** pictures, embedded objects and unusual formulas. The text says so for a picture over a quarter of the slide or alone on it, for objects and for formulas. Alternative texts and the targets of links are left out.
-- **Embedding:** a slide longer than a chunk is cut between lines; each part starts with the slide's heading (its title cut to 200 characters), and a table goes on with its header. Empty slides are not stored.
+- **Not read:** pictures, embedded objects, unusual formulas and what is drawn into a chart. The text says so (for a picture only over a quarter of the slide or alone on it). Alternative texts and the targets of links are left out.
+- **Embedding:** a slide longer than a chunk is cut between lines, a longer line between words; each part starts with the slide's heading (a long title cut), and a table goes on with its header, a long row in its own columns. Empty slides are not stored.
 - **Errors:** a damaged, password-protected or too large file, a legacy `.ppt` and an `.odp` are answered with a 400 that says so. At most two presentations are read at once; others wait.
 
 ## Data-box messages (`.zfo`)
