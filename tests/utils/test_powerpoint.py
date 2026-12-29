@@ -3,6 +3,8 @@
 import copy
 import datetime
 import io
+import random
+import time
 import zipfile
 
 import pytest
@@ -12,6 +14,7 @@ from pptx.enum.chart import XL_CHART_TYPE
 from pptx.oxml import parse_xml
 from pptx.util import Inches
 
+from app.routes.document_routes import _prepare_documents_sync
 from app.utils import ooxml, powerpoint
 from app.utils.document_loader import get_loader, process_documents
 from app.utils.powerpoint import PowerPointError, PowerPointLoader
@@ -288,6 +291,69 @@ def test_comments_name_their_authors(text, authors, comments, kind):
     )
 
 
+@pytest.mark.parametrize(
+    "kind, expected",
+    [
+        ("arabicPlain", "3"),
+        ("circleNumDbPlain", "(3)"),
+        ("thaiAlphaPeriod", "-"),
+        ("hebrew2Minus", "-"),
+    ],
+)
+def test_no_list_number_that_is_not_on_the_slide(kind, expected):
+    assert powerpoint._number(kind, 3) == expected
+
+
+M = 'xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"'
+
+
+def paragraph(xml):
+    return powerpoint._paragraph_text(ooxml.ET.fromstring(f"<a:p {A} {M}>{xml}</a:p>"))
+
+
+def test_a_formula_does_not_become_another_number():
+    def r(text):
+        return f"<m:r><m:t>{text}</m:t></m:r>"
+
+    assert (
+        paragraph(
+            "<a:r><a:t>Úrok = </a:t></a:r><m:oMath>"
+            f"<m:sSup><m:sSupPr/><m:e>{r('1.05')}</m:e><m:sup>{r('2')}</m:sup></m:sSup>"
+            f"{r('×')}<m:f><m:num>{r('1')}</m:num><m:den>{r('12')}</m:den></m:f></m:oMath>"
+        )
+        == "Úrok = (1.05)^(2)×(1)/(12)"
+    )
+    assert (
+        paragraph(f"<m:oMath><m:nary><m:e>{r('5')}</m:e></m:nary></m:oMath>")
+        == "[a formula is not read]"
+    )
+
+
+def test_a_footnote_mark_does_not_become_a_digit_of_the_amount():
+    raised = '<a:r><a:rPr baseline="30000"/><a:t>1</a:t></a:r>'
+    assert paragraph(f"<a:r><a:t>1000</a:t></a:r>{raised}") == "1000^1"
+
+
+def test_alternatives_give_the_one_that_can_be_read(text):
+    mc = 'xmlns:mc="mc"'
+
+    def add(name, content):
+        if name != "ppt/slides/slide1.xml":
+            return content
+        shape = "<p:sp><p:txBody><a:p><a:r><a:t>5 000 Kč</a:t></a:r></a:p></p:txBody></p:sp>"
+        xml = (
+            f"<mc:AlternateContent {mc}><mc:Choice><p:contentPart/></mc:Choice>"
+            f"<mc:Fallback>{shape}</mc:Fallback></mc:AlternateContent>"
+            f"<mc:AlternateContent {mc}><mc:Choice><p:contentPart/></mc:Choice>"
+            "</mc:AlternateContent>"
+        )
+        return content.replace(b"</p:spTree>", xml.encode() + b"</p:spTree>")
+
+    assert text(edited(deck(("A", None)), add)) == (
+        "## Slide 1: A\n\n5 000 Kč\n\n[an object on this slide is not read]"
+    )
+
+
 # --- tables, charts, diagrams ---------------------------------------------------------------
 def table(slide, rows):
     shape = slide.shapes.add_table(
@@ -324,6 +390,32 @@ def test_labels_of_merged_cells_are_repeated_but_not_amounts(text, new):
         "| Beta |  | y |",
         "| Celkem |  | z |",
     ]
+
+
+@pytest.mark.parametrize(
+    "amount", ["USD 5m", "Kč 500", "Total: 100", "1 000 000 Kč", "2025 Kč"]
+)
+def test_a_merged_amount_is_never_repeated(text, new, amount):
+    presentation, slide = new()
+    made = table(
+        slide, [["Celkem", amount, ""], ["Pokuta", amount, "x"], ["", "", "y"]]
+    )
+    made.cell(0, 1).merge(made.cell(0, 2))
+    made.cell(1, 1).merge(made.cell(2, 1))
+    made.cell(1, 0).merge(made.cell(2, 0))
+    assert text(presentation).split("\n\n")[1].split("\n") == [
+        f"| Celkem | {amount} |  |",
+        "|---|---|---|",
+        f"| Pokuta | {amount} | x |",
+        "| Pokuta |  | y |",
+    ]
+
+
+def test_a_number_like_a_year_is_repeated_only_in_the_header():
+    budget = powerpoint._Budget()
+    for years in ("2025", "2025/26", "2025–2026"):
+        assert powerpoint._label(years, budget, header=True) == years
+        assert powerpoint._label(years, budget) == ""
 
 
 def chart(slide, kind, data):
@@ -370,6 +462,79 @@ def test_a_chart_of_points(text, new):
     assert "| x | B |\n|---|---|\n| 9 | 4 |" in text(presentation)
 
 
+def chart_xml(series, before="", after=""):
+    return ooxml.ET.fromstring(
+        f'<c:chartSpace xmlns:c="c" {A}>{before}<c:chart><c:plotArea><c:lineChart>'
+        f"{series}</c:lineChart>{after}</c:plotArea></c:chart></c:chartSpace>"
+    )
+
+
+def cache(name, kind, *values, code="General"):
+    points = "".join(
+        f'<c:pt idx="{at}"><c:v>{value}</c:v></c:pt>' for at, value in enumerate(values)
+    )
+    code = f"<c:formatCode>{code}</c:formatCode>" if kind == "num" else ""
+    return (
+        f"<c:{name}><c:{kind}Ref><c:{kind}Cache>{code}{points}"
+        f"</c:{kind}Cache></c:{kind}Ref></c:{name}>"
+    )
+
+
+@pytest.mark.parametrize(
+    "setting, date",
+    [
+        ("", "2024-01-31"),
+        ('<c:date1904 val="0"/>', "2024-01-31"),
+        ('<c:date1904 val="1"/>', "2028-02-01"),
+        ("<c:date1904/>", "2028-02-01"),
+    ],
+)
+def test_chart_dates_in_both_systems(setting, date):
+    series = cache("cat", "num", 45322, code="yyyy\\-mm\\-dd") + cache("val", "num", 7)
+    root = chart_xml(f"<c:ser>{series}</c:ser>", before=setting)
+    blocks = powerpoint._chart(root, powerpoint._Budget())
+    assert blocks[1].endswith(f"| {date} | 7 |")
+
+
+def test_a_chart_names_its_axes_labels_and_hidden_series():
+    def title(text):
+        return f"<c:title><c:tx><c:rich><a:p><a:r><a:t>{text}</a:t></a:r></a:p></c:rich></c:tx></c:title>"
+
+    label = (
+        '<c:dLbls><c:dLbl><c:idx val="1"/><c:tx><c:rich><a:p><a:r><a:t>odhad</a:t>'
+        "</a:r></a:p></c:rich></c:tx></c:dLbl></c:dLbls>"
+    )
+    seen = (
+        f"<c:ser>{cache('tx', 'str', 'Dluh')}{label}{cache('val', 'num', 1, 2)}</c:ser>"
+    )
+    hidden = f"<c:ser>{cache('tx', 'str', 'Tajný')}{cache('val', 'num', 3, 4)}</c:ser>"
+    root = chart_xml(
+        f"{seen}<c:extLst><c:ext>{hidden}</c:ext></c:extLst>",
+        after=f"<c:catAx>{title('Rok')}</c:catAx><c:valAx>{title('mil. Kč')}</c:valAx>",
+    )
+    assert powerpoint._chart(root, powerpoint._Budget()) == [
+        "[chart; axes: Rok, mil. Kč]",
+        "|  | Dluh | Tajný (hidden in the chart) |\n|---|---|---|\n"
+        "| 1 | 1 | 3 |\n| 2 | 2 (odhad) | 4 |",
+    ]
+
+
+def test_large_charts_take_no_more_than_their_share_of_time():
+    names = chart_xml(
+        f"<c:ser>{cache('cat', 'str', *range(40_000))}{cache('val', 'num', 1)}</c:ser>"
+    )
+    level = '<c:lvl><c:pt idx="0"><c:v/></c:pt></c:lvl>'
+    first = "".join(f'<c:pt idx="{n}"><c:v/></c:pt>' for n in range(20_000))
+    levels = chart_xml(
+        f"<c:ser><c:cat><c:lvl>{first}</c:lvl>{level * 20_000}</c:cat></c:ser>"
+    )
+    start = time.monotonic()
+    powerpoint._chart(names, powerpoint._Budget())
+    with pytest.raises(PowerPointError, match="too large"):
+        powerpoint._chart(levels, powerpoint._Budget())
+    assert time.monotonic() - start < 10  # it was minutes
+
+
 def test_a_diagram_is_an_outline():
     point = '<d:pt modelId="{}"{}><d:t><a:p><a:r><a:t>{}</a:t></a:r></a:p></d:t></d:pt>'
     link = '<d:cxn srcId="{}" destId="{}" srcOrd="{}"/>'
@@ -406,6 +571,18 @@ def test_a_slide_that_is_only_a_picture_says_so(text, new):
     assert text(presentation) == ("## Slide 1\n\n[a picture on this slide is not read]")
 
 
+@pytest.mark.parametrize("inches, noted", [(1, False), (7, True)])
+def test_a_large_picture_beside_a_text_is_noted(text, new, inches, noted):
+    from PIL import Image
+
+    picture = io.BytesIO()
+    Image.new("RGB", (9, 9)).save(picture, "PNG")
+    presentation, slide = new()
+    box(slide, "Příloha č. 1")
+    slide.shapes.add_picture(picture, 0, 0, Inches(inches), Inches(inches))
+    assert ("[a picture on this slide is not read]" in text(presentation)) is noted
+
+
 # --- chunks -----------------------------------------------------------------------------------
 def test_a_long_slide_is_cut_into_parts_that_stand_alone(load, new):
     presentation, slide = new(TITLE_ONLY)
@@ -437,6 +614,75 @@ def test_the_whole_text_from_stored_chunks(load):
     assert whole.count("## Slide 1: A") == 1 and whole.count("# PAGE 1\n") == 1
     assert "# PAGE 2\n\n## Slide 2: B\n\n- y" in whole
     assert whole.partition("# PAGE")[2].count("x") == 2000
+
+
+@pytest.mark.parametrize("length", [100, 240, 1230, 1240, 5000])
+@pytest.mark.parametrize("chunk_size", [100, 500, 1500])
+def test_a_long_title(load, monkeypatch, length, chunk_size):
+    monkeypatch.setattr(powerpoint, "CHUNK_SIZE", chunk_size)
+    title = " ".join(f"{n:04}" for n in range(length // 5))
+    chunks = load(deck((title, "text " * 200)), raw_text=False)
+    joined = " ".join(chunk.page_content for chunk in chunks)
+    assert title.split()[-1] in joined and joined.count("text") == 200
+    assert len(joined) < 5 * (length + 1000)
+
+
+def stored_and_joined(documents):
+    chunks = _prepare_documents_sync(documents, "f1", "u1", False)
+    return process_documents(chunks)
+
+
+def test_joined_chunks_are_the_text_again():
+    """Whatever is on the slides: nothing is lost, repeated or moved."""
+    rng = random.Random(11)
+
+    def words(most):
+        count = rng.randint(1, most)
+        return " ".join(rng.choice(["x", "Kč", "smlouva"]) for _ in range(count))
+
+    for _ in range(150):
+        slides = []
+        for number in range(1, rng.randint(2, 5)):
+            blocks = []
+            for _ in range(rng.randint(0, 6)):
+                kind = rng.choice(["text", "table", "notes", "bars"])
+                lines = [words(rng.choice([5, 400])) for _ in range(rng.randint(1, 30))]
+                if kind == "table":
+                    lines = [f"| {words(9)} | 1 |" for _ in lines]
+                    lines.insert(1, "|---|---|")
+                elif kind == "notes":
+                    lines.insert(0, powerpoint._NOTES)
+                elif kind == "bars":
+                    lines = [f"| {line}" for line in lines]
+                blocks.append("\n".join(lines))
+            slides.append(powerpoint._Slide(number, words(20), False, blocks))
+        size = powerpoint.CHUNK_SIZE - 250
+        documents = []
+        for slide in slides:
+            for chunk in slide.chunks(size):
+                assert len(chunk.text) <= size
+                metadata = {"page": slide.number, "slide": slide.number, "source": "a"}
+                if chunk.prefix is not None:
+                    metadata.update(chunk_prefix=chunk.prefix, chunk_join=chunk.join)
+                documents.append(
+                    powerpoint.Document(page_content=chunk.text, metadata=metadata)
+                )
+        expected = "a\n" + "".join(
+            f"\n# PAGE {slide.number}\n\n{slide.text()}" for slide in slides
+        )
+        assert stored_and_joined(documents) == expected.strip()
+
+
+def test_a_table_without_a_header_is_not_repeated_in_the_whole_text(load, new):
+    presentation, slide = new(TITLE_ONLY)
+    slide.shapes.title.text = "Splátky"
+    table(slide, [[f"Splátka {n}", "1000 Kč"] for n in range(1, 100)])
+    slide.notes_slide.notes_text_frame.text = "slovo " * 600
+    documents = load(presentation, raw_text=False)
+    assert len(documents) > 3
+    whole = stored_and_joined(documents)
+    assert whole.count("| Splátka 1 |") == whole.count("[speaker notes]") == 1
+    assert whole.count("1000 Kč") == 99 and whole.count("slovo") == 600
 
 
 # --- files that cannot be read ----------------------------------------------------------------
@@ -504,6 +750,31 @@ def test_limits(load, monkeypatch, limit, value):
         load(deck(("A", "text " * 20)))
 
 
+@pytest.mark.parametrize(
+    "part, old, new",
+    [
+        ("ppt/presentation.xml", b'<p:sldSz cx="', b'<p:sldSz cx="' + b"9" * 400),
+        (
+            "ppt/slides/slide1.xml",
+            b"<a:p>",
+            b'<a:p><a:pPr><a:buAutoNum startAt="' + b"9" * 4300 + b'"/></a:pPr>',
+        ),
+    ],
+)
+def test_absurd_numbers_do_not_stop_the_reader(load, part, old, new):
+    data = edited(
+        deck(("A", "b\nc")), lambda n, c: c.replace(old, new) if n == part else c
+    )
+    assert "b" in load(data)[0].page_content
+
+
+def test_an_unexpected_error_of_a_number_is_a_damaged_file():
+    for error in (OverflowError, ValueError, ZeroDivisionError):
+        with pytest.raises(PowerPointError, match="damaged"):
+            with ooxml.reading(powerpoint._Budget()):
+                raise error("internals")
+
+
 def test_groups_in_groups_without_end(load):
     def nest(name, content):
         if name == "ppt/slides/slide1.xml":
@@ -524,6 +795,8 @@ def test_groups_in_groups_without_end(load):
         ("a.PPSX", ""),
         ("a.potm", ""),
         ("a.ppt", ""),
+        ("a.pot", ""),
+        ("a.pptx", "application/pdf"),
         ("a.odp", ""),
         ("upload", PPTX),
         ("upload", "application/vnd.ms-powerpoint; charset=binary"),

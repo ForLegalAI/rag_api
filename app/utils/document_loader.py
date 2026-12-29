@@ -27,7 +27,6 @@ from app.utils.powerpoint import (
     POWERPOINT_CONTENT_TYPES,
     POWERPOINT_EXTENSIONS,
     PowerPointLoader,
-    join_slide_chunk,
 )
 from app.utils.odt import ODT_EXTENSIONS, ODT_MEDIA_TYPE, OdtLoader
 from app.utils.zfo import ZFO_EXTENSIONS, ZFO_MEDIA_TYPE, ZfoLoader
@@ -276,6 +275,11 @@ def get_loader(
         content_type == ODT_MEDIA_TYPE and file_ext not in _BINARY_FILE_EXTENSIONS
     ):
         loader = OdtLoader(filepath, raw_text=raw_text)
+    elif file_ext in POWERPOINT_EXTENSIONS | OTHER_PRESENTATION_EXTENSIONS or (
+        content_type in POWERPOINT_CONTENT_TYPES
+        and file_ext not in _BINARY_FILE_EXTENSIONS
+    ):
+        loader = PowerPointLoader(filepath, raw_text=raw_text)
     elif file_ext == "pdf" or file_content_type == "application/pdf":
         loader = SafePyPDFLoader(filepath)
     elif file_ext == "csv" or file_content_type == "text/csv":
@@ -317,11 +321,6 @@ def get_loader(
         "application/xhtml+xml",
     ]:
         loader = UnstructuredXMLLoader(filepath)
-    elif file_ext in POWERPOINT_EXTENSIONS | OTHER_PRESENTATION_EXTENSIONS or (
-        content_type in POWERPOINT_CONTENT_TYPES
-        and file_ext not in _BINARY_FILE_EXTENSIONS
-    ):
-        loader = PowerPointLoader(filepath, raw_text=raw_text)
     elif file_ext == "md" or (
         file_content_type
         in [
@@ -460,12 +459,9 @@ def process_documents(documents: List[Document]) -> str:
         if last_part is not None and part != last_part:
             processed_text = processed_text.rstrip("\n") + "\n\n"
         last_part = part
-        if "sheet" in doc.metadata:
+        if "sheet" in doc.metadata or "slide" in doc.metadata:
             # Rows never overlap, and equal ones must not be taken for one.
             processed_text = join_sheet_chunk(processed_text, new_content, doc.metadata)
-            continue
-        if isinstance(slide := doc.metadata.get("slide"), int):
-            processed_text = join_slide_chunk(processed_text, new_content, slide)
             continue
         if processed_text.endswith(new_content[:CHUNK_OVERLAP]):
             processed_text += new_content[CHUNK_OVERLAP:]

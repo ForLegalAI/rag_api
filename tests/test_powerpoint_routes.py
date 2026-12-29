@@ -1,5 +1,6 @@
 """A presentation through /text and /embed, on its own and in a data-box message."""
 
+from app.utils.document_loader import process_documents
 from tests.test_main import auth_headers, override_vector_store  # noqa: F401 (fixtures)
 from tests.test_zfo_routes import post_embed, post_text, stored  # noqa: F401
 from tests.utils.pptx_fixtures import PPTX, deck
@@ -32,6 +33,18 @@ def test_embed_stores_the_slide_as_the_page(auth_headers, stored):
         (0, "## Slide 1: Nároky\n\n- pokuta 25 000 Kč"),
         (2, "## Slide 3: Závěr\n\n- smír"),
     ]
+
+
+def test_two_presentations_in_one_message_keep_all_headings(auth_headers, stored):
+    message = zfo(
+        message_xml(
+            dm_file("a.pptx", DECK, PPTX, "main")
+            + dm_file("b.pptx", DECK, PPTX, "enclosure")
+        )
+    )
+    assert post_embed(auth_headers, "zprava.zfo", message).status_code == 200
+    whole = process_documents(stored)
+    assert whole.count("## Slide 1: Nároky") == whole.count("## Slide 3: Závěr") == 2
 
 
 def test_attached_to_a_data_box_message(auth_headers, stored):

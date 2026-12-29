@@ -39,7 +39,7 @@ from app.utils.ooxml import (
 
 POWERPOINT_EXTENSIONS = frozenset({"pptx", "pptm", "ppsx", "ppsm", "potx", "potm"})
 # Not read, but recognised, so that the error says what to do.
-OTHER_PRESENTATION_EXTENSIONS = frozenset({"ppt", "pps", "odp"})
+OTHER_PRESENTATION_EXTENSIONS = frozenset({"ppt", "pps", "pot", "odp"})
 POWERPOINT_CONTENT_TYPES = frozenset(
     {
         "application/vnd.ms-powerpoint",
@@ -60,6 +60,9 @@ _MAX_REPEAT_CHARS = 200  # a longer text of a merged cell is not a label
 # Left free in a chunk: in a data-box message the loader puts the attachment's
 # heading there, and /embed a line that names the message.
 _HEADING_ROOM = 250
+_MAX_TITLE_CHARS = 200  # of a title repeated in every chunk of its slide
+_MIN_PIECE = 100  # of text in a chunk, however small CHUNK_SIZE is
+_LARGE_PICTURE = 0.25  # of the slide: not a logo, perhaps a scanned page
 _ROW_TOLERANCE = 0.02  # of the slide's height: shapes that stand side by side
 
 _READERS = threading.BoundedSemaphore(2)
@@ -92,12 +95,23 @@ class _Budget(Budget):
 
 
 # --- text of a shape ------------------------------------------------------------------
+# What can be read of a shape, a text or a table.
+_READABLE = frozenset(
+    {"sp", "grpSp", "graphicFrame", "pic", "cxnSp", "r", "fld", "m", "oMath"}
+    | {"tbl", "chart", "relIds", "oleObj"}
+)
+
+
 def _choice(e: ET.Element) -> List[ET.Element]:
-    """The children, with the first of alternatives for newer versions."""
+    """The children, with the first readable of alternatives for each version."""
     found: List[ET.Element] = []
     for item in e:
         if local(item.tag) == "AlternateContent":
             options = [o for o in item if local(o.tag) in ("Choice", "Fallback")]
+            for option in options:
+                if any(local(part.tag) in _READABLE for part in option):
+                    options = [option]
+                    break
             if options:
                 found += _choice(options[0])
         else:
@@ -112,19 +126,56 @@ def _paragraph_text(p: ET.Element) -> str:
         if name == "br":
             parts.append("\n")
         elif name in ("r", "fld"):
-            t = child(item, "t")
-            text = (t.text or "") if t is not None else ""
-            style = child(item, "rPr")
-            if (
-                text.strip()
-                and style is not None
-                and style.get("strike", "noStrike") != "noStrike"
-            ):
-                text = f"~~{text}~~"
-            parts.append(text)
-        elif name not in ("pPr", "endParaRPr"):  # a formula
-            parts += [t.text or "" for t in item.iter() if local(t.tag) == "t"]
+            parts.append(_run(item))
+        elif name not in ("pPr", "endParaRPr"):
+            try:
+                parts.append(_formula(item))
+            except _UnknownFormula:
+                parts.append("[a formula is not read]")
     return clean("".join(parts).replace("~~~~", ""))
+
+
+def _run(run: ET.Element) -> str:
+    t, style = child(run, "t"), child(run, "rPr")
+    text = (t.text or "") if t is not None else ""
+    if not text.strip() or style is None:
+        return text
+    if integer(style.get("baseline")) > 0 and text[:1].isdigit():
+        text = f"^{text}"  # 1000 with a footnote 1 is not 10001
+    if style.get("strike", "noStrike") != "noStrike":
+        text = f"~~{text}~~"
+    return text
+
+
+class _UnknownFormula(Exception):
+    """A formula with a part that would not read as what it means."""
+
+
+def _formula(e: ET.Element) -> str:
+    """A formula in one line: ``(1.05)^(2) × (1)/(12)``."""
+    name = local(e.tag)
+
+    def part(which: str) -> str:
+        found = child(e, which)
+        return _formula(found) if found is not None else ""
+
+    if name == "t":
+        return e.text or ""
+    if name == "f":
+        return f"({part('num')})/({part('den')})"
+    if name in ("sSup", "sSub", "sSubSup"):
+        below = f"_({part('sub')})" if name != "sSup" else ""
+        above = f"^({part('sup')})" if name != "sSub" else ""
+        return f"({part('e')}){below}{above}"
+    if name == "rad":
+        degree = part("deg")
+        return f"√{f'[{degree}]' if degree else ''}({part('e')})"
+    if name == "d":
+        return f"({', '.join(_formula(i) for i in e if local(i.tag) == 'e')})"
+    if name in ("m", "oMathPara", "oMath", "r", "e", "num", "den", "sub", "sup", "deg"):
+        inside = [i for i in e if not local(i.tag).endswith("Pr")]
+        return "".join(_formula(i) for i in inside)
+    raise _UnknownFormula(name)
 
 
 _BULLETS = frozenset({"buNone", "buChar", "buAutoNum", "buBlip"})
@@ -139,8 +190,20 @@ def _bullet(sources: Sequence[Optional[ET.Element]]) -> Optional[ET.Element]:
     return None
 
 
+_NUMBERS = re.compile(
+    r"(arabic|alpha[UL]c|roman[UL]c)(Period|ParenR|ParenBoth|Plain)|arabicDb\w+"
+)
+
+
 def _number(kind: str, value: int) -> str:
-    """A list number as PowerPoint writes it: arabicPeriod, alphaLcParenR, …"""
+    """A list number as PowerPoint writes it: arabicPeriod, alphaLcParenR, …
+
+    A bullet for a number in another script, rather than one not on the slide.
+    """
+    if kind.startswith("circleNum"):
+        return f"({value})"
+    if value < 1 or not _NUMBERS.fullmatch(kind):
+        return "-"
     text = str(value)
     if kind.startswith("alpha"):
         text = chr(97 + (value - 1) % 26) * min((value - 1) // 26 + 1, 5)
@@ -157,6 +220,8 @@ def _number(kind: str, value: int) -> str:
         text = text.upper()
     if kind.endswith("ParenBoth"):
         return f"({text})"
+    if kind.endswith("Plain"):
+        return text
     return f"{text})" if kind.endswith("ParenR") else f"{text}."
 
 
@@ -296,11 +361,10 @@ def _table(table: ET.Element, budget: Budget) -> str:
             if is_true(tc.get("hMerge")):
                 # Over several columns only a header says something of each.
                 if row and not rows:
-                    text = _label(row[-1], budget)
+                    text = _label(row[-1], budget, header=True)
             elif is_true(tc.get("vMerge")):
                 if rows and len(row) < len(rows[-1]):
-                    above = rows[-1][len(row)]
-                    text = "" if re.match(r"\W*\d", above) else _label(above, budget)
+                    text = _label(rows[-1][len(row)], budget)
             else:
                 text = in_cell("\n".join(_lines(child(tc, "txBody"))))
             row.append(text)
@@ -310,82 +374,111 @@ def _table(table: ET.Element, budget: Budget) -> str:
     return _markdown(rows, budget)
 
 
-def _label(text: str, budget: Budget) -> str:
-    """The text of a merged cell, to be repeated, unless it is a long one."""
-    if len(text) > _MAX_REPEAT_CHARS:
+_YEARS = re.compile(r"(19|20)\d\d(\s?[/–-]\s?(\d\d|(19|20)\d\d))?")
+
+
+def _label(text: str, budget: Budget, header: bool = False) -> str:
+    """The text of a merged cell, to be repeated, if it is only a label.
+
+    A text with a digit can be an amount, which must not count twice; a year
+    over several columns cannot.
+    """
+    if len(text) > _MAX_REPEAT_CHARS or (
+        any(map(str.isdigit, text)) and not (header and _YEARS.fullmatch(text))
+    ):
         return ""
     budget.take("chars", len(text))
     return text
 
 
-def _points(data: Optional[ET.Element], budget: Budget) -> Dict[int, str]:
+def _points(
+    data: Optional[ET.Element], budget: Budget, date1904: bool = False
+) -> Dict[int, str]:
     """The values a chart keeps for its series or categories, by position."""
     if data is None:
         return {}
     levels: List[Dict[int, str]] = [{}]
-    code = GENERAL
+    code, numeric = GENERAL, False
     for e in data.iter():
         name = local(e.tag)
-        if name == "lvl":  # categories in groups, the innermost first
+        if name in ("numCache", "numLit"):
+            numeric = True
+        elif name == "lvl":  # categories in groups, the innermost first
             levels.append({})
         elif name == "formatCode":
             code = e.text or GENERAL
         elif name == "pt":
             v = child(e, "v")
             text = clean((v.text or "") if v is not None else "")
-            if local(data.tag) != "tx" and "lvl" not in data.attrib:
-                text = _value(text, e.get("formatCode") or code, data)
+            if numeric:
+                text = _value(text, e.get("formatCode") or code, date1904)
             levels[-1][integer(e.get("idx"))] = text
     levels = [level for level in levels if level]
     if not levels:
         return {}
     points = levels[0]
+    order = sorted(points)
     for outer in levels[1:]:
         label = ""
-        for at in sorted(points):
+        budget.take("chars", 10 * len(order))
+        for at in order:
             label = outer.get(at, label)
             budget.take("chars", len(label))
             points[at] = f"{label} / {points[at]}" if label else points[at]
     return points
 
 
-def _value(text: str, code: str, data: ET.Element) -> str:
-    if not any(local(e.tag) in ("numCache", "numLit") for e in data.iter()):
-        return text
+def _value(text: str, code: str, date1904: bool) -> str:
     try:
-        return format_number(exact_number(text), code)
+        return format_number(exact_number(text), code, date1904)
     except (InvalidOperation, ValueError, OverflowError):
         return text
 
 
 def _chart(root: ET.Element, budget: Budget) -> List[str]:
-    """The title of a chart and its values as a table."""
-    title = ""
-    for e in root.iter():
-        if local(e.tag) == "chart":
-            title = " ".join("\n".join(_title_lines(child(e, "title"))).split())
-            break
-    series = []
-    for ser in root.iter():
-        if local(ser.tag) != "ser":
-            continue
+    """The titles of a chart and of its axes, and its values as a table."""
+    title, axes, date1904 = "", [], False
+    series, found = [], []
+    waiting = [(root, False)]
+    while waiting:  # in the order of the file
+        e, hidden = waiting.pop()
+        name = local(e.tag)
+        if name == "date1904":
+            date1904 = is_true(e.get("val", "1"))
+        elif name == "chart":
+            title = _title(e)
+        elif name.endswith("Ax") and _title(e):
+            axes.append(_title(e))
+        if name == "ser":
+            found.append((e, hidden))
+        else:
+            hidden = hidden or name == "extLst"  # series the author filtered out
+            waiting += [(item, hidden) for item in reversed(e)]
+    for ser, hidden in found:
         names = _points(child(ser, "tx"), budget)
         tx = child(ser, "tx")
         literal = child(tx, "v") if tx is not None else None
         name = " ".join(names.values()) or (
             clean(literal.text or "") if literal is not None else ""
         )
-        labels = child(ser, "cat")
-        values = child(ser, "val")
+        name = name or f"{len(series) + 1}"
+        labels, values = child(ser, "cat"), child(ser, "val")
+        labels = labels if labels is not None else child(ser, "xVal")
+        values = values if values is not None else child(ser, "yVal")
+        shown = _points(values, budget, date1904)
+        for at, label in _own_labels(ser).items():
+            shown[at] = f"{shown[at]} ({label})" if shown.get(at) else label
         series.append(
             (
-                name or f"{len(series) + 1}",
-                _points(labels if labels is not None else child(ser, "xVal"), budget),
-                _points(values if values is not None else child(ser, "yVal"), budget),
+                f"{name} (hidden in the chart)" if hidden else name,
+                _points(labels, budget, date1904),
+                shown,
                 _points(child(ser, "bubbleSize"), budget),
             )
         )
     heading = f"[chart: {title}]" if title else "[chart]"
+    if axes:
+        heading = f"{heading[:-1]}; axes: {', '.join(axes)}]"
     if not any(values for _, _, values, _ in series):
         return [f"{heading[:-1]}, its values are not read]"]
     tables = []
@@ -415,10 +508,26 @@ def _chart(root: ET.Element, budget: Budget) -> List[str]:
     return [heading, *tables]
 
 
-def _title_lines(title: Optional[ET.Element]) -> List[str]:
+def _title(e: ET.Element) -> str:
+    """The title of a chart or an axis, in one line."""
+    title = child(e, "title")
     if title is None:
-        return []
-    return [_paragraph_text(p) for p in title.iter() if local(p.tag) == "p"]
+        return ""
+    lines = [_paragraph_text(p) for p in title.iter() if local(p.tag) == "p"]
+    return " ".join(" ".join(lines).split())
+
+
+def _own_labels(ser: ET.Element) -> Dict[int, str]:
+    """The texts typed at single points of a series, by position."""
+    labels = {}
+    for label in children(ser, "dLbls"):
+        at, tx = child(label, "idx"), child(label, "tx")
+        if local(label.tag) == "dLbl" and at is not None and tx is not None:
+            lines = [_paragraph_text(p) for p in tx.iter() if local(p.tag) == "p"]
+            text = " ".join(" ".join(lines).split())
+            if text:
+                labels[integer(at.get("val"))] = text
+    return labels
 
 
 def _diagram(root: ET.Element) -> List[str]:
@@ -455,68 +564,87 @@ _NOTES = "[speaker notes]"
 _UNSEEN = "[not visible on the slide]"
 
 
+class _Chunk(NamedTuple):
+    text: str
+    # Of a chunk that goes on from the one before: how much of its start only
+    # repeats, and what stood between the two. See join_sheet_chunk.
+    prefix: Optional[int] = None
+    join: str = ""
+
+
 class _Slide(NamedTuple):
     number: int
-    heading: str
+    title: str
+    hidden: bool
     blocks: List[str]
-    titled: bool
+
+    def heading(self, longest: Optional[int] = None) -> str:
+        title = self.title
+        if longest is not None and len(title) > longest:
+            title = f"{title[:longest].rstrip()}…"
+        heading = f"## Slide {self.number}" + (f": {title}" if title else "")
+        return f"{heading} (hidden slide)" if self.hidden else heading
 
     def text(self) -> str:
-        return "\n\n".join([self.heading, *self.blocks])
+        return "\n\n".join([self.heading(), *self.blocks])
 
-    def chunks(self, size: int) -> Iterator[str]:
-        """The slide in parts of about ``size``, each with its heading."""
-        parts = [self.heading]
-        room = size - len(self.heading)
-        for block in self.blocks:
-            for piece in _pieces(block, size - len(self.heading) - 2):
-                if len(parts) > 1 and len(piece) + 2 > room:
-                    yield "\n\n".join(parts)
-                    parts = [self.heading]
-                    room = size - len(self.heading)
-                parts.append(piece)
-                room -= len(piece) + 2
-        yield "\n\n".join(parts)
+    def chunks(self, size: int) -> Iterator[_Chunk]:
+        """The slide in parts of about ``size`` that can stand alone.
+
+        Each starts with the slide's heading, and what goes on from the part
+        before with its label or the header of its table.
+        """
+        text = self.text()
+        if len(text) <= size:
+            yield _Chunk(text)
+            return
+        blocks, longest = self.blocks, min(_MAX_TITLE_CHARS, size // 4)
+        if len(self.title) > longest:
+            blocks = [self.title, *blocks]
+        heading = text = self.heading(longest)
+        started, prefix, joined = False, None, ""
+        for block in blocks:
+            label, units = _units(block, size - len(heading) - 2)
+            whole = len(heading) + 2 + len(block) <= size
+            for at, (join, unit) in enumerate(units):
+                needed = len(join) + len(block if at == 0 and whole else unit)
+                if started and len(text) + needed > size:
+                    yield _Chunk(text, prefix, joined)
+                    text = heading + "\n\n"
+                    if at and label:
+                        text += label + "\n"
+                    prefix, joined = len(text), join
+                    text += unit
+                else:
+                    text += (join if started else "\n\n") + unit
+                started = True
+        yield _Chunk(text, prefix, joined)
 
 
-def _pieces(block: str, size: int) -> Iterator[str]:
-    """A block between its lines, each piece with its label or table header."""
-    if len(block) <= size:
-        yield block
-        return
+def _units(block: str, size: int) -> Tuple[str, List[Tuple[str, str]]]:
+    """What to repeat when a block goes on in another chunk, and its lines,
+    each with what stands before it."""
     lines = block.split("\n")
-    labels = 2 if block.startswith("| ") else int(lines[0] in (_NOTES, _UNSEEN))
-    start = lines[:labels]
-    length = sum(len(line) + 1 for line in start)
-    if length > size // 3:
-        start, length, labels = [], 0, 0
-    piece, room = list(start), size - length
-    for line in _cut(lines[labels:], size - length - 1):
-        if len(piece) > len(start) and len(line) + 1 > room:
-            yield "\n".join(piece)
-            piece, room = list(start), size - length
-        piece.append(line)
-        room -= len(line) + 1
-    yield "\n".join(piece)
-
-
-def _cut(lines: List[str], size: int) -> Iterator[str]:
-    """The lines, a longer one than ``size`` cut between words."""
-    for line in lines:
-        at = 0
-        while len(line) - at > size:
-            end = line.rfind(" ", at + size // 2, at + size) + 1 or at + size
-            yield line[at:end]
-            at = end
-        yield line[at:]
-
-
-def join_slide_chunk(text: str, chunk: str, slide: int) -> str:
-    """``text`` with a stored chunk of a slide added, its heading only once."""
-    heading, _, rest = chunk.partition("\n\n")
-    if rest and heading.startswith(f"## Slide {slide}") and heading in text:
-        chunk = rest
-    return f"{text.rstrip()}\n\n{chunk}"
+    count = int(lines[0] in (_NOTES, _UNSEEN))
+    if block.startswith("| ") and len(lines) > 1 and lines[1].startswith("|---"):
+        count = 2
+    label = "\n".join(lines[:count])
+    if len(label) > size // 3:
+        label, count = "", 0
+    size = max(size - len(label) - 1, _MIN_PIECE)
+    units = []
+    for line in lines[count:]:
+        join, at = "\n", 0
+        while len(line) - at > size:  # cut between words
+            end = line.rfind(" ", at + size // 2, at + size)
+            cut = end if end > at else at + size
+            units.append((join, line[at:cut]))
+            join, at = (" ", cut + 1) if end > at else ("", cut)
+        units.append((join, line[at:]))
+    if label:
+        first = f"{label}\n{units[0][1]}" if units else label
+        units = [("", first), *units[1:]]
+    return label, [("\n\n", units[0][1]), *units[1:]]
 
 
 class _Pptx(Package):
@@ -598,17 +726,12 @@ class _Pptx(Package):
         relations = self.relations(name)
         reader = _SlideReader(self, relations, self._templates_of(relations))
         blocks = reader.blocks(_shape_tree(root))
-        if not blocks and reader.pictures:
+        if reader.large_pictures or (reader.pictures and not blocks):
             blocks.append("[a picture on this slide is not read]")
         blocks += self._comments(relations)
         blocks += self._notes(relations)
         hidden = root.get("show") in ("0", "false")
-        heading = f"## Slide {number}"
-        if reader.title:
-            heading += f": {reader.title}"
-        if hidden:
-            heading += " (hidden slide)"
-        slide = _Slide(number, heading, blocks, bool(reader.title))
+        slide = _Slide(number, reader.title, hidden, blocks)
         self.budget.take("chars", len(slide.text()))
         return slide
 
@@ -704,7 +827,7 @@ class _SlideReader:
         self.relations = relations
         self.layout, self.master = templates
         self.title = ""
-        self.pictures = False
+        self.pictures = self.large_pictures = False
 
     def blocks(self, shapes: List[ET.Element]) -> List[str]:
         blocks: List[str] = []
@@ -722,6 +845,8 @@ class _SlideReader:
                 if placeholder.kind in _TITLES and text and not self.title:
                     self.title = " ".join(text.split())
                     continue
+            if local(shape.tag) == "pic" and self._is_large(shape):
+                self.large_pictures = True
             found = self._shape(shape, placeholder, models)
             if found and self._is_out_of_sight(shape):
                 blocks += self._unseen(found)
@@ -777,6 +902,12 @@ class _SlideReader:
             or box.y + box.height < 0
         )
 
+    def _is_large(self, shape: ET.Element) -> bool:
+        box, (width, height) = self._place(shape), self.pptx.size
+        return box is not None and (
+            box.width * box.height >= _LARGE_PICTURE * width * height
+        )
+
     @staticmethod
     def _unseen(blocks: List[str]) -> List[str]:
         """Marks what a shape says that is hidden or beside the slide."""
@@ -821,6 +952,10 @@ class _SlideReader:
         if name == "pic":
             self.pictures = True
             return []
+        if name not in ("sp", "cxnSp"):
+            if name in ("nvGrpSpPr", "grpSpPr", "extLst"):  # of the group itself
+                return []
+            return ["[an object on this slide is not read]"]
         styles = [model.style for model in models if model.style is not None]
         if placeholder and _kind(placeholder) == "body":
             if self.master.body_style is not None and placeholder.kind != "subTitle":
@@ -846,7 +981,7 @@ class _SlideReader:
                 if name == "oleObj":
                     kind = clean(e.get("progId") or "")
                     return [f"[an embedded object ({kind or '?'}) is not read]"]
-        return []
+        return ["[an object on this slide is not read]"]
 
     def _chart(self, e: ET.Element) -> List[str]:
         relation = self.relations.get(relation_id(e))
@@ -894,19 +1029,22 @@ class PowerPointLoader:
         )
         if self.raw_text:
             ends = ["\n"] * (len(slides) - 1) + [""]  # an empty line
-            texts = [(s.number, s.text() + end) for s, end in zip(slides, ends)]
+            chunks = [(s, _Chunk(s.text() + end)) for s, end in zip(slides, ends)]
         else:
             size = max(CHUNK_SIZE - _HEADING_ROOM, CHUNK_SIZE // 2)
-            texts = [
-                (slide.number, text)
+            chunks = [
+                (slide, chunk)
                 for slide in slides
-                if slide.blocks or slide.titled  # nothing to find in "Slide 7"
-                for text in slide.chunks(size)
+                if slide.blocks or slide.title  # nothing to find in "Slide 7"
+                for chunk in slide.chunks(size)
             ]
-        documents = [
-            Document(page_content=text, metadata={"page": number, "slide": number})
-            for number, text in texts
-        ]
+        documents = []
+        for slide, chunk in chunks:
+            metadata = {"page": slide.number, "slide": slide.number}
+            # A longer one is cut again, and each half would lose the prefix.
+            if chunk.prefix is not None and len(chunk.text) <= CHUNK_SIZE:
+                metadata.update(chunk_prefix=chunk.prefix, chunk_join=chunk.join)
+            documents.append(Document(page_content=chunk.text, metadata=metadata))
         documents = documents or [Document(page_content="")]
         for document in documents:
             document.metadata["source"] = self.filepath

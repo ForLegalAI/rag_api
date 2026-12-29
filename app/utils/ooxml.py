@@ -16,6 +16,8 @@ import zlib
 from contextlib import contextmanager
 from typing import Dict, Iterator, List, NamedTuple, Optional, Tuple
 
+from app.config import logger
+
 MAX_HELD_ELEMENTS = 1_000_000  # XML elements at once, some 100 bytes each
 MAX_HELD_BYTES = 32 * 1024 * 1024  # of XML held at once
 MAX_SILENT_BYTES = 1024 * 1024  # of XML without a tag
@@ -69,6 +71,11 @@ def reading(budget: Budget) -> Iterator[None]:
         raise budget.too_large() from None
     except RuntimeError:  # an entry flagged as encrypted
         raise budget.encrypted() from None
+    except (ArithmeticError, ValueError) as e:  # a number nobody expects
+        if isinstance(e, type(budget.damaged())):
+            raise
+        logger.warning("Office file with an unexpected value: %s", type(e).__name__)
+        raise budget.damaged() from None
 
 
 def has_encrypted_package(source, budget: Budget) -> bool:
@@ -210,11 +217,14 @@ def children(e: ET.Element, name: str) -> List[ET.Element]:
 
 
 def relation_id(e: ET.Element, name: str = "id") -> str:
-    """``r:id`` or another reference; ``id`` alone is something else."""
+    """``r:id`` or another reference.
+
+    ``id`` alone is something else on a slide, but some programs mean it so.
+    """
     for key, value in e.attrib.items():
         if key.startswith("{") and local(key) == name:
             return value
-    return ""
+    return e.get(name, "")
 
 
 def is_true(value: Optional[str]) -> bool:
@@ -222,8 +232,9 @@ def is_true(value: Optional[str]) -> bool:
 
 
 def integer(value: Optional[str], default: int = 0) -> int:
+    # Longer ones are no number of anything, and too much for a float.
     try:
-        return int(value) if value else default
+        return int(value) if value and len(value) <= 18 else default
     except ValueError:
         return default
 
