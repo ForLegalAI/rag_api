@@ -1,6 +1,5 @@
 # app/routes/document_routes.py
 import os
-import re
 import sys
 import uuid
 from pathlib import Path
@@ -96,6 +95,7 @@ from app.models import (
 from app.services.vector_store.async_pg_vector import AsyncPgVector
 from app.utils.async_utils import run_in_executor
 from app.utils.document_loader import (
+    KNOWN_EXTENSIONS,
     get_loader,
     clean_text,
     process_documents,
@@ -383,19 +383,18 @@ def extract_text_from_documents(documents: List[Document], file_ext: str) -> str
     return text_content.rstrip("\n")
 
 
-def _check_text_size(text: str, parts: int, filename: str, file_id: str) -> None:
+def _check_text_size(text: str, parts: int, file_ext: str, file_id: str) -> None:
     """Logs how much text a file gave, and refuses more than the limit.
 
     The name of the file is not logged: it names matters and parties.
     """
-    extension = re.search(r"\.([A-Za-z0-9]{1,10})$", filename or "")
     size, limit = len(text), TEXT_EXTRACTION_MAX_CHARS
     too_long = 0 < limit < size
     logger.log(
         logging.WARNING if too_long else logging.INFO,
-        "Text extracted | file_id=%s | type=%s | parts=%d | chars=%d%s",
-        file_id,
-        extension.group(1).lower() if extension else "?",
+        "Text extracted | file_id=%r | type=%s | parts=%d | chars=%d%s",
+        file_id[:100],  # free text from the client; %r keeps it on one line
+        file_ext if file_ext in KNOWN_EXTENSIONS else "other",
         parts,
         size,
         f" | over the limit of {limit}" if too_long else "",
@@ -1660,7 +1659,7 @@ async def extract_text_from_file(
 
         # Extract text content from loaded documents
         text_content = extract_text_from_documents(data, file_ext)
-        _check_text_size(text_content, len(data), file.filename, file_id)
+        _check_text_size(text_content, len(data), file_ext, file_id)
 
         response = {
             "text": text_content,
@@ -1676,7 +1675,9 @@ async def extract_text_from_file(
         return response
 
     except HTTPException as http_exc:
-        logger.error(
+        logger.log(
+            # A text over the limit is an answer, not a failure, and is logged.
+            logging.DEBUG if http_exc.status_code == 413 else logging.ERROR,
             "HTTP Exception in extract_text_from_file | Status: %d | Detail: %s",
             http_exc.status_code,
             http_exc.detail,

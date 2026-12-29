@@ -109,6 +109,18 @@ _JSON_CONTENT_TYPES = frozenset(
 )
 
 
+# Extensions that say something about a file. Any other "extension" may be a
+# piece of its name ("Novak vs.Beta") and must not be logged.
+KNOWN_EXTENSIONS = (
+    _BINARY_FILE_EXTENSIONS
+    | _ASIC_EXTENSIONS
+    | OTHER_SPREADSHEET_EXTENSIONS
+    | _JSON_EXTENSIONS
+    | frozenset(known_source_ext)
+    | {"csv", "htm", "html", "md", "ppt", "pptx", "rst", "txt", "xml"}
+)
+
+
 def detect_file_encoding(filepath: str) -> str:
     """
     Detect the encoding of a file using BOM markers and chardet for broader support.
