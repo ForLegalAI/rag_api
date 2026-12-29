@@ -1,9 +1,11 @@
 # app/routes/document_routes.py
 import os
+import re
 import sys
 import uuid
 from pathlib import Path
 import hashlib
+import logging
 import traceback
 import aiofiles
 import aiofiles.os
@@ -44,6 +46,7 @@ from app.config import (
     EMBEDDING_MAX_QUEUE_SIZE,
     PARALLEL_EXECUTION,
     RAG_DISTANCE_THRESHOLD,
+    TEXT_EXTRACTION_MAX_CHARS,
 )
 from app.scope import file_clause, files_clause, resolve_scope
 
@@ -378,6 +381,33 @@ def extract_text_from_documents(documents: List[Document], file_ext: str) -> str
 
     # Remove trailing newline
     return text_content.rstrip("\n")
+
+
+def _check_text_size(text: str, parts: int, filename: str, file_id: str) -> None:
+    """Logs how much text a file gave, and refuses more than the limit.
+
+    The name of the file is not logged: it names matters and parties.
+    """
+    extension = re.search(r"\.([A-Za-z0-9]{1,10})$", filename or "")
+    size, limit = len(text), TEXT_EXTRACTION_MAX_CHARS
+    too_long = 0 < limit < size
+    logger.log(
+        logging.WARNING if too_long else logging.INFO,
+        "Text extracted | file_id=%s | type=%s | parts=%d | chars=%d%s",
+        file_id,
+        extension.group(1).lower() if extension else "?",
+        parts,
+        size,
+        f" | over the limit of {limit}" if too_long else "",
+    )
+    if too_long:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"The text of this file is too long: {size:,} characters, and the "
+                f"limit is {limit:,}. Please upload a smaller file or a part of it."
+            ),
+        )
 
 
 def _page_number(value) -> Optional[int]:
@@ -1604,6 +1634,8 @@ async def extract_text_from_file(
     or null, ``file`` the attachment's name or null), and ``title`` (null
     unless the loader knows one). Without it the response is unchanged,
     except that ``title`` is added when a loader knows one.
+
+    A text longer than ``TEXT_EXTRACTION_MAX_CHARS`` is answered with 413.
     """
     user_id = get_user_id(request, entity_id)
     validated_temp_file_path = _make_unique_temp_path(user_id, file.filename)
@@ -1628,6 +1660,7 @@ async def extract_text_from_file(
 
         # Extract text content from loaded documents
         text_content = extract_text_from_documents(data, file_ext)
+        _check_text_size(text_content, len(data), file.filename, file_id)
 
         response = {
             "text": text_content,
