@@ -95,8 +95,8 @@ from app.models import (
 from app.services.vector_store.async_pg_vector import AsyncPgVector
 from app.utils.async_utils import run_in_executor
 from app.utils.document_loader import (
-    KNOWN_EXTENSIONS,
     get_loader,
+    loggable_type,
     clean_text,
     process_documents,
     cleanup_temp_encoding_file,
@@ -392,12 +392,14 @@ def _check_text_size(text: str, parts: int, file_ext: str, file_id: str) -> None
     too_long = 0 < limit < size
     logger.log(
         logging.WARNING if too_long else logging.INFO,
-        "Text extracted | file_id=%r | type=%s | parts=%d | chars=%d%s",
-        file_id[:100],  # free text from the client; %r keeps it on one line
-        file_ext if file_ext in KNOWN_EXTENSIONS else "other",
+        "Text extracted | type=%s | parts=%d | chars=%d%s | file_id=%r",
+        loggable_type(file_ext),
         parts,
         size,
         f" | over the limit of {limit}" if too_long else "",
+        # Free text from the client: %r keeps it on one line, and at the end it
+        # cannot pass for another field.
+        file_id[:100],
     )
     if too_long:
         raise HTTPException(
@@ -1676,7 +1678,7 @@ async def extract_text_from_file(
 
     except HTTPException as http_exc:
         logger.log(
-            # A text over the limit is an answer, not a failure, and is logged.
+            # Over the limit: _check_text_size has logged it, and it is no error.
             logging.DEBUG if http_exc.status_code == 413 else logging.ERROR,
             "HTTP Exception in extract_text_from_file | Status: %d | Detail: %s",
             http_exc.status_code,

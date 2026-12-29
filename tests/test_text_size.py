@@ -60,18 +60,30 @@ def test_the_size_is_logged(auth_headers, limit, caplog):
     post_text(auth_headers, "a.txt", b"hello", "text/plain")
     assert [r.levelname for r in logged(caplog)] == ["INFO", "WARNING"]
     for record in logged(caplog):
-        assert "file_id='f1' | type=txt | parts=1 | chars=5" in record.getMessage()
+        assert "type=txt | parts=1 | chars=5" in record.getMessage()
     assert not [r for r in caplog.records if r.levelname == "ERROR"]
 
 
 @pytest.mark.parametrize(
-    "name", ["Novak v. Beta", "Novak vs.Beta", "Smlouva.Novak", "spis 12.2024"]
+    "name, kind",
+    [
+        ("Novak v. Beta", "other"),
+        ("Novak vs.Beta", "other"),
+        ("Smlouva.Novak", "other"),
+        ("spis 12.2024", "other"),
+        ("Novak vs.Swift", "code"),
+        ("Plna moc Novak J.R", "code"),
+        ("Zaloba Alfa s.r.o", "other"),
+    ],
 )
-def test_no_piece_of_the_file_name_is_logged(auth_headers, caplog, name):
+def test_no_piece_of_the_file_name_is_logged(auth_headers, caplog, name, kind):
     caplog.set_level(logging.INFO)
     post_text(auth_headers, name, b"hello", "text/plain")
     (record,) = logged(caplog)
-    assert "type=other | parts=1" in record.getMessage()
+    # The whole line, so that nothing else can be in it.
+    assert record.getMessage() == (
+        f"Text extracted | type={kind} | parts=1 | chars=5 | file_id='f1'"
+    )
 
 
 def test_a_file_id_cannot_forge_a_log_line(auth_headers, caplog):
@@ -100,14 +112,16 @@ def test_a_container_counts_as_a_whole_and_leaves_nothing_behind(
     assert not [path for path in tmp_path.rglob("*") if path.is_file()]
 
 
-@pytest.mark.parametrize("value, expected", [("", 0), ("250000", 250000)])
+@pytest.mark.parametrize("value, expected", [(None, 0), ("", 0), ("250000", 250000)])
 def test_the_setting_is_read_from_the_environment(value, expected):
     code = (
         "import tests.conftest\n"
         "from app.routes.document_routes import TEXT_EXTRACTION_MAX_CHARS as limit\n"
         "print('limit', limit)"
     )
-    env = {**os.environ, "TEXT_EXTRACTION_MAX_CHARS": value}
+    env = {k: v for k, v in os.environ.items() if k != "TEXT_EXTRACTION_MAX_CHARS"}
+    if value is not None:
+        env["TEXT_EXTRACTION_MAX_CHARS"] = value
     done = subprocess.run(
         [sys.executable, "-c", code], env=env, capture_output=True, text=True
     )
