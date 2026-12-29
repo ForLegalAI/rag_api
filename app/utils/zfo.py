@@ -68,6 +68,7 @@ _EXTENSION_FOR = {
     "application/rtf": ".rtf",
     "text/rtf": ".rtf",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-excel": ".xls",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
     "image/png": ".png",
     "image/jpeg": ".jpg",

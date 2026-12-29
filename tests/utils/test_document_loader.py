@@ -1265,7 +1265,7 @@ def test_get_loader_raw_text_leaves_pdf_alone(tmp_path):
         # changes/comments; the markdown Content-Type must not override that.
         ("report.docx", "PandocDocxLoader"),
         ("book.epub", "UnstructuredEPubLoader"),
-        ("data.xlsx", "UnstructuredExcelLoader"),
+        ("data.xlsx", "ExcelLoader"),
         ("slides.pptx", "UnstructuredPowerPointLoader"),
     ],
 )
