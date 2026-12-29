@@ -22,6 +22,12 @@ from app.utils.excel import (
     ExcelLoader,
     join_sheet_chunk,
 )
+from app.utils.powerpoint import (
+    OTHER_PRESENTATION_EXTENSIONS,
+    POWERPOINT_CONTENT_TYPES,
+    POWERPOINT_EXTENSIONS,
+    PowerPointLoader,
+)
 from app.utils.odt import ODT_EXTENSIONS, ODT_MEDIA_TYPE, OdtLoader
 from app.utils.zfo import ZFO_EXTENSIONS, ZFO_MEDIA_TYPE, ZfoLoader
 from app.utils.containers import strip_chunk_context_line
@@ -57,7 +63,6 @@ from langchain_community.document_loaders import (
     UnstructuredXMLLoader,
     UnstructuredRSTLoader,
     UnstructuredRTFLoader,
-    UnstructuredPowerPointLoader,
     UnstructuredEmailLoader,
 )
 
@@ -74,12 +79,14 @@ _IMAGE_EXTENSIONS = frozenset(
 # so it belongs here too, as do raster image formats.
 _BINARY_FILE_EXTENSIONS = (
     frozenset(
-        {"pdf", "doc", "docx", "ppt", "pptx", "epub", "msg", "eml", "rtf"}
+        {"pdf", "doc", "docx", "epub", "msg", "eml", "rtf"}
     )
     | _IMAGE_EXTENSIONS
     | ZFO_EXTENSIONS
     | ODT_EXTENSIONS
     | EXCEL_EXTENSIONS
+    | POWERPOINT_EXTENSIONS
+    | OTHER_PRESENTATION_EXTENSIONS
 )
 
 # ASiC signature containers (ZIP). Not read yet: a ZIP needs its own safety
@@ -288,6 +295,11 @@ def get_loader(
         content_type == ODT_MEDIA_TYPE and file_ext not in _BINARY_FILE_EXTENSIONS
     ):
         loader = OdtLoader(filepath, raw_text=raw_text)
+    elif file_ext in POWERPOINT_EXTENSIONS | OTHER_PRESENTATION_EXTENSIONS or (
+        content_type in POWERPOINT_CONTENT_TYPES
+        and file_ext not in _BINARY_FILE_EXTENSIONS
+    ):
+        loader = PowerPointLoader(filepath, raw_text=raw_text)
     elif file_ext == "pdf" or file_content_type == "application/pdf":
         loader = SafePyPDFLoader(filepath)
     elif file_ext == "csv" or file_content_type == "text/csv":
@@ -329,11 +341,6 @@ def get_loader(
         "application/xhtml+xml",
     ]:
         loader = UnstructuredXMLLoader(filepath)
-    elif file_ext in ["ppt", "pptx"] or file_content_type in [
-        "application/vnd.ms-powerpoint",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    ]:
-        loader = UnstructuredPowerPointLoader(filepath)
     elif file_ext == "md" or (
         file_content_type
         in [
@@ -472,7 +479,7 @@ def process_documents(documents: List[Document]) -> str:
         if last_part is not None and part != last_part:
             processed_text = processed_text.rstrip("\n") + "\n\n"
         last_part = part
-        if "sheet" in doc.metadata:
+        if "sheet" in doc.metadata or "slide" in doc.metadata:
             # Rows never overlap, and equal ones must not be taken for one.
             processed_text = join_sheet_chunk(processed_text, new_content, doc.metadata)
             continue

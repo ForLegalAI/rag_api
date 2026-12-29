@@ -18,7 +18,7 @@ from app.routes.document_routes import (
     _prepare_documents_sync,
     extract_text_from_documents,
 )
-from app.utils import excel
+from app.utils import excel, ooxml
 from app.utils.document_loader import get_loader, process_documents
 from app.utils.excel import ExcelError, ExcelLoader
 from tests.utils.excel_fixtures import (
@@ -605,13 +605,13 @@ def test_a_cell_in_the_last_corner(text):
         ("_MAX_CHARS", 30, 5),
         ("_MAX_SHEET_BYTES", 300, 5),
         ("_MAX_ELEMENTS", 20, 5),
-        ("_MAX_HELD_ELEMENTS", 20, 5),
+        ("MAX_HELD_ELEMENTS", 20, 5),
         ("_MAX_PART_BYTES", 300, 1),
     ],
 )
 def test_limits(text, monkeypatch, limit, value, rows):
     data = book(*([12345, 67890] for _ in range(rows)))
-    monkeypatch.setattr(excel, limit, value)
+    monkeypatch.setattr(excel if hasattr(excel, limit) else ooxml, limit, value)
     with pytest.raises(ExcelError, match="too large"):
         text(data)
 
@@ -633,9 +633,9 @@ ROW = "<row><c><v>1</v></c></row>"
     "limits, strings, inner",
     [
         # One text without an end, in a cell or shared, also as CDATA.
-        ({"_MAX_SILENT_BYTES": 200_000}, "", "<c><v>" + "1" * 500_000 + "</v></c>"),
+        ({"MAX_SILENT_BYTES": 200_000}, "", "<c><v>" + "1" * 500_000 + "</v></c>"),
         (
-            {"_MAX_SILENT_BYTES": 200_000},
+            {"MAX_SILENT_BYTES": 200_000},
             "<si><t><![CDATA[" + "<a>" * 200_000 + "]]></t></si>",
             "",
         ),
@@ -644,13 +644,13 @@ ROW = "<row><c><v>1</v></c></row>"
         # Elements that hold nothing.
         ({"_MAX_ELEMENTS": 5000}, "", "<c/>" * 5001),
         ({"_MAX_ELEMENTS": 5000}, "<si/>" * 5001, ""),
-        ({"_MAX_HELD_ELEMENTS": 5000}, "", "<c/>" * 200_000),
-        ({"_MAX_HELD_BYTES": 100_000}, "", "<c><v>1</v></c>" * 50_000),
+        ({"MAX_HELD_ELEMENTS": 5000}, "", "<c/>" * 200_000),
+        ({"MAX_HELD_BYTES": 100_000}, "", "<c><v>1</v></c>" * 50_000),
     ],
 )
 def test_what_gives_no_cell_is_bounded_too(text, monkeypatch, limits, strings, inner):
     for name, value in limits.items():
-        monkeypatch.setattr(excel, name, value)
+        monkeypatch.setattr(excel if hasattr(excel, name) else ooxml, name, value)
     if "_MAX_CHARS" in limits:
         strings *= 20
     with pytest.raises(ExcelError, match="too large"):

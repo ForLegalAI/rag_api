@@ -9,6 +9,7 @@
 > - **Email support** — `.eml` and `.msg` (Outlook) files are parsed, with sender/recipient/subject/date headers optionally prepended (`EMAIL_INCLUDE_HEADERS`). Bcc is never exposed.
 > - **`.rtf` support** added.
 > - **Excel workbooks as tables** (`.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xls`): one Markdown table per sheet, values as Excel shows them, on `/text` and on the embedding routes. See [Excel workbooks](#excel-workbooks-xlsx-xls). Files embedded before keep their old chunks until they are embedded again.
+> - **PowerPoint slides** (`.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`): one part per slide, its number as the page, without placeholder prompts, on `/text` and on the embedding routes. Legacy `.ppt` is refused with a clear error. See [PowerPoint presentations](#powerpoint-presentations-pptx). Files embedded before keep their old text until embedded again.
 > - **`.odt` support** (OpenDocument text): headings, lists, tables, notes, text boxes, tracked changes, comments and headers/footers, on `/text` and on the embedding routes. See [OpenDocument text](#opendocument-text-odt).
 > - **JSON Lines** (`.jsonl`, `.ndjson`) load as text, and `.msg` is also recognized by the `application/x-msg` alias some Windows clients send.
 > - **Legacy `.doc` is rejected** with a clear error asking the user to convert to `.docx` (the old binary format could not be loaded reliably).
@@ -66,6 +67,17 @@ Each sheet is one Markdown table under `## <sheet name>`, so that every value st
 - **Marked:** hidden sheets, rows and columns (their content is read), comments (`[comment Novák: …]`), formulas saved without a result (`[no saved result: C9 =SUM(C5:C8)]`; an `.xls` does not say this), workbooks calculated only on request, and charts and text boxes, which are not read (not told for `.xls`).
 - **Embedding:** chunks hold whole rows, each with the sheet's name and, when one was recognised, the header (left out where it is unclear whether it still applies). A row longer than a chunk goes on in the next one in its own columns, with its first cell repeated. `metadata.sheet` names the sheet. `GET /documents/{id}/context` leaves the repeated lines out.
 - **Errors:** a damaged or password-protected file, one over 2 million filled cells or otherwise too large, a web page or text file named `.xls`, and `.xlsb` and `.ods` are answered with a 400 that says so. At most two workbooks are read at once; others wait.
+
+## PowerPoint presentations (`.pptx`)
+
+Each slide is one part under `## Slide 7: <title>`. Its number is the page: `pages=true` returns it, and a citation in LibreChat points at the slide.
+
+- **Read:** texts with their bullets, levels and list numbers, tables (Markdown; the text of a cell merged over rows, or over columns of the header, is repeated unless it has a digit, so that no amount counts twice; a year in the header is), the values of charts with the names of their axes, SmartArt as an outline, comments (`[comment Novák: …]`). Struck-through text is written `~~so~~`, a raised footnote mark `1000^1`, a formula in one line. Shapes are read from top to bottom, those side by side from left to right.
+- **Speaker notes are included**, under `[speaker notes]`. They are often meant for the speaker only, and whoever can query the file can read them. Hidden slides are marked `(hidden slide)`, shapes that are hidden or beside the slide `[not visible on the slide]`.
+- **Left out:** the prompts of placeholders nobody filled in ("Click to add title", also in Czech and Slovak), slide numbers, automatic dates, and what stands only on the layout or master. A footer or typed date is given once, on the first slide that has it.
+- **Not read:** pictures, embedded objects, unusual formulas and what is drawn into a chart. The text says so (for a picture only over a quarter of the slide or alone on it). Alternative texts and the targets of links are left out.
+- **Embedding:** a slide longer than a chunk is cut between lines, a longer line between words; each part starts with the slide's heading (a long title cut), and a table goes on with its header, a long row in its own columns. Empty slides are not stored.
+- **Errors:** a damaged, password-protected or too large file, a legacy `.ppt` and an `.odp` are answered with a 400 that says so. At most two presentations are read at once; others wait.
 
 ## Data-box messages (`.zfo`)
 

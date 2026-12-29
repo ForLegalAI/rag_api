@@ -1266,7 +1266,7 @@ def test_get_loader_raw_text_leaves_pdf_alone(tmp_path):
         ("report.docx", "PandocDocxLoader"),
         ("book.epub", "UnstructuredEPubLoader"),
         ("data.xlsx", "ExcelLoader"),
-        ("slides.pptx", "UnstructuredPowerPointLoader"),
+        ("slides.pptx", "PowerPointLoader"),
     ],
 )
 def test_get_loader_raw_text_respects_binary_extensions_over_markdown_mime(

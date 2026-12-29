@@ -13,12 +13,10 @@ bounded, and XML with a DOCTYPE is refused.
 """
 
 import io
-import posixpath
 import re
 import threading
 import xml.etree.ElementTree as ET
 import zipfile
-import zlib
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -27,9 +25,29 @@ from typing import Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 from langchain_core.documents import Document
 
 from app.config import CHUNK_SIZE, logger
+from app.utils.ooxml import (
+    OLE,
+    ZIP,
+    Budget,
+    Events,
+    Package,
+    Relation,
+    child,
+    children,
+    clean,
+    comment,
+    has_encrypted_package,
+    in_cell,
+    integer,
+    is_true,
+    local,
+    reading,
+    relation_id,
+)
 from app.utils.excel_format import (
     BUILTIN_FORMATS,
     GENERAL,
+    exact_number,
     format_number,
     format_text,
     is_date_format,
@@ -54,9 +72,6 @@ _MAX_CHARS = 60_000_000  # text of one workbook
 _MAX_SHEET_BYTES = 512 * 1024 * 1024  # uncompressed XML of all sheets, streamed
 _MAX_PART_BYTES = 128 * 1024 * 1024  # all other parts: texts, styles, comments
 _MAX_ELEMENTS = 10_000_000  # XML elements in all; a cell has two or three
-_MAX_HELD_ELEMENTS = 1_000_000  # at once, some 100 bytes each
-_MAX_HELD_BYTES = 32 * 1024 * 1024  # of XML held at once: a row, a text
-_MAX_SILENT_BYTES = 1024 * 1024  # without a tag; a cell has up to 32,767 characters
 _MAX_XLS_BYTES = 64 * 1024 * 1024
 _MAX_MERGES = 100_000
 _MAX_COMMENTS = 100_000
@@ -72,8 +87,6 @@ _HEADING_ROOM = 250
 
 _READERS = threading.BoundedSemaphore(2)
 
-_ZIP = b"PK\x03\x04"
-_OLE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _DEFAULT_PASSWORD = "VelvetSweatshop"  # Excel opens such files without asking
 
 _DAMAGED = "This Excel file is damaged and cannot be read."
@@ -120,8 +133,7 @@ class _Sheet:
     notes: List[str] = field(default_factory=list)
 
 
-class _Budget:
-    """What is left of the limits for the whole workbook."""
+class _Budget(Budget):
 
     def __init__(self) -> None:
         self.cells = _MAX_CELLS
@@ -133,11 +145,14 @@ class _Budget:
         self.merges = _MAX_MERGES
         self.comments = _MAX_COMMENTS
 
-    def take(self, what: str, amount: int = 1) -> None:
-        left = getattr(self, what) - amount
-        if left < 0:
-            raise ExcelError(_TOO_LARGE)
-        setattr(self, what, left)
+    def damaged(self) -> ValueError:
+        return ExcelError(_DAMAGED)
+
+    def encrypted(self) -> ValueError:
+        return ExcelError(_ENCRYPTED)
+
+    def too_large(self) -> ValueError:
+        return ExcelError(_TOO_LARGE)
 
 
 class _RowBuilder:
@@ -168,14 +183,6 @@ class _RowBuilder:
         )
 
 
-_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
-_LINE_END = re.compile(r"[ \t]*(?:\r\n?|\n)[ \t]*")
-
-
-def _clean(text: str) -> str:
-    return _LINE_END.sub("\n", _CONTROL.sub("", text)).strip()
-
-
 def _number_cell(value: Decimal, code: str, date1904: bool) -> Tuple[str, str]:
     text = format_number(value, code, date1904)
     if is_date_format(code):
@@ -185,107 +192,18 @@ def _number_cell(value: Decimal, code: str, date1904: bool) -> Tuple[str, str]:
 
 
 # --- .xlsx ----------------------------------------------------------------------------
-class _Part(io.RawIOBase):
-    """One part of the ZIP, counted as it is read (declared sizes can lie)."""
-
-    def __init__(self, stream, budget: _Budget, limit: str):
-        self._stream = stream
-        self._budget = budget
-        self._limit = limit
-        self._tail = b""
-
-    def read(self, size: int = -1) -> bytes:
-        data = self._stream.read(1 << 16 if size is None or size < 0 else size)
-        self._budget.take(self._limit, len(data))
-        # In UTF-8 a DOCTYPE cannot hide, and without one no entity is expanded.
-        seen = self._tail + data
-        if b"<!DOCTYPE" in seen or b"<!ENTITY" in seen or b"\x00" in data:
-            raise ExcelError(_DAMAGED)
-        self._tail = data[-8:]
-        return data
-
-
-class _Events:
-    """The parser's events for one part, with what it holds bounded.
-
-    Counted per piece of the file, before the events are looked at: a text
-    without an end, or elements that hold nothing, must not get far either.
-    """
-
-    def __init__(self, part: _Part, budget: _Budget):
-        self._part = part
-        self._budget = budget
-        self.root: Optional[ET.Element] = None
-        self.release()
-
-    def release(self) -> None:
-        """Says that what was read so far has been dropped."""
-        self._elements = self._bytes = 0
-
-    def __iter__(self) -> Iterator[Tuple[str, ET.Element]]:
-        parser = ET.XMLPullParser(("start", "end"))
-        silent = 0
-        while data := self._part.read(1 << 16):
-            parser.feed(data)
-            events = list(parser.read_events())
-            silent = 0 if events else silent + len(data)
-            self._elements += len(events) // 2
-            self._bytes += len(data)
-            self._budget.take("elements", len(events) // 2)
-            if (
-                silent > _MAX_SILENT_BYTES
-                or self._elements > _MAX_HELD_ELEMENTS
-                or self._bytes > _MAX_HELD_BYTES
-            ):
-                raise ExcelError(_TOO_LARGE)
-            if self.root is None and events:
-                self.root = events[0][1]
-            yield from events
-        parser.close()
-        yield from parser.read_events()
-
-
-def _local(tag: str) -> str:
-    """A tag without its namespace: Strict Open XML files have their own."""
-    return tag.rpartition("}")[2]
-
-
-def _child(e: ET.Element, name: str) -> Optional[ET.Element]:
-    for child in e:
-        if _local(child.tag) == name:
-            return child
-    return None
-
-
-def _children(e: ET.Element, name: str) -> List[ET.Element]:
-    child = _child(e, name)
-    return list(child) if child is not None else []
-
-
-def _attribute(e: ET.Element, name: str) -> str:
-    """An attribute by its local name, such as ``r:id``."""
-    for key, value in e.attrib.items():
-        if _local(key) == name:
-            return value
-    return ""
-
-
-def _true(value: Optional[str]) -> bool:
-    return value in ("1", "true", "on")
-
-
 _ESCAPED = re.compile(r"_x([0-9A-Fa-f]{4})_")
 
 
 def _rich_text(e: ET.Element) -> str:
     """The text of ``<si>``, ``<is>`` or a comment, without phonetic hints."""
     parts = []
-    for child in e:
-        name = _local(child.tag)
+    for item in e:
+        name = local(item.tag)
         if name == "t":
-            parts.append(child.text or "")
+            parts.append(item.text or "")
         elif name == "r":
-            t = _child(child, "t")
+            t = child(item, "t")
             parts.append((t.text or "") if t is not None else "")
     return _unescape("".join(parts))
 
@@ -333,71 +251,28 @@ def _range(reference: str) -> _Merge:
     )
 
 
-def _int(value: Optional[str], default: int = 0) -> int:
-    try:
-        return int(value) if value else default
-    except ValueError:
-        return default
-
-
-class _Relation(NamedTuple):
-    kind: str  # the last word of its type: worksheet, comments, drawing
-    target: str
-
-
-class _Xlsx:
+class _Xlsx(Package):
     def __init__(self, archive: zipfile.ZipFile, budget: _Budget):
-        self.archive = archive
-        self.budget = budget
-        self.names = {name.lower(): name for name in archive.namelist()}
+        super().__init__(archive, budget)
         self.date1904 = False
         self.manual = False
         self.texts: List[str] = []
         self.styles: List[Tuple[str, bool]] = []  # format code, bold
 
-    # -- parts
-    def _open(self, name: str, limit: str = "part_bytes") -> _Part:
-        found = self.names.get(name.lower())
-        if found is None:
-            raise ExcelError(_DAMAGED)
-        return _Part(self.archive.open(found), self.budget, limit)
-
-    def _tree(self, name: str) -> ET.Element:
-        with self._open(name) as part:
-            events = _Events(part, self.budget)
-            for _ in events:
-                pass
-            return events.root
-
-    def _relations(self, name: str) -> Dict[str, _Relation]:
-        folder, base = posixpath.split(name)
-        path = posixpath.join(folder, "_rels", f"{base}.rels")
-        relations = {}
-        if path.lower() in self.names:
-            for e in self._tree(path):
-                target = (e.get("Target") or "").replace("\\", "/")
-                if e.get("TargetMode") != "External":
-                    target = posixpath.normpath(posixpath.join("/", folder, target))
-                    relations[e.get("Id", "")] = _Relation(
-                        (e.get("Type") or "").rpartition("/")[2], target.lstrip("/")
-                    )
-        return relations
-
     # -- the workbook
     def sheets(self) -> Iterator[_Sheet]:
-        main = [r for r in self._relations("").values() if r.kind == "officeDocument"]
-        name = main[0].target if main else "xl/workbook.xml"
+        name = self.main_part("xl/workbook.xml")
         if name.lower() not in self.names or name.lower().endswith(".bin"):
             raise ExcelError(self._other_kind())
-        workbook = self._tree(name)
-        if _local(workbook.tag) != "workbook":
+        workbook = self.tree(name)
+        if local(workbook.tag) != "workbook":
             raise ExcelError(self._other_kind())
-        relations = self._relations(name)
+        relations = self.relations(name)
         listed: List[ET.Element] = []
         for e in workbook:
-            tag = _local(e.tag)
+            tag = local(e.tag)
             if tag == "workbookPr":
-                self.date1904 = _true(e.get("date1904"))
+                self.date1904 = is_true(e.get("date1904"))
             elif tag == "calcPr":
                 self.manual = e.get("calcMode") == "manual"
             elif tag == "sheets":
@@ -413,9 +288,9 @@ class _Xlsx:
 
         for e in listed:
             sheet = _Sheet(
-                _clean(e.get("name") or ""), e.get("state", "visible") != "visible"
+                clean(e.get("name") or ""), e.get("state", "visible") != "visible"
             )
-            relation = relations.get(_attribute(e, "id"))
+            relation = relations.get(relation_id(e))
             if relation is None:
                 raise ExcelError(_DAMAGED)
             if relation.kind == "worksheet":
@@ -438,11 +313,11 @@ class _Xlsx:
         return _NOT_EXCEL
 
     def _read_texts(self, name: str) -> None:
-        with self._open(name) as part:
-            events = _Events(part, self.budget)
+        with self.open(name) as part:
+            events = Events(part, self.budget)
             for event, e in events:
-                if event == "end" and _local(e.tag) == "si":
-                    text = _clean(_rich_text(e))
+                if event == "end" and local(e.tag) == "si":
+                    text = clean(_rich_text(e))
                     self.budget.take("shared_chars", len(text))
                     self.texts.append(text)
                     events.root.clear()
@@ -452,19 +327,21 @@ class _Xlsx:
         codes = dict(BUILTIN_FORMATS)
         fonts: List[bool] = []
         cells: List[Tuple[int, int]] = []
-        for e in self._tree(name):
-            tag = _local(e.tag)
+        for e in self.tree(name):
+            tag = local(e.tag)
             if tag == "numFmts":
                 for fmt in e:
-                    codes[_int(fmt.get("numFmtId"))] = _unescape(
+                    codes[integer(fmt.get("numFmtId"))] = _unescape(
                         fmt.get("formatCode") or GENERAL
                     )
             elif tag == "fonts":
                 for font in e:
-                    bold = _child(font, "b")
-                    fonts.append(bold is not None and _true(bold.get("val", "1")))
+                    bold = child(font, "b")
+                    fonts.append(bold is not None and is_true(bold.get("val", "1")))
             elif tag == "cellXfs":
-                cells = [(_int(x.get("numFmtId")), _int(x.get("fontId"))) for x in e]
+                cells = [
+                    (integer(x.get("numFmtId")), integer(x.get("fontId"))) for x in e
+                ]
         self.styles = [
             (codes.get(code) or GENERAL, 0 <= font < len(fonts) and fonts[font])
             for code, font in cells
@@ -475,10 +352,10 @@ class _Xlsx:
         rows = _RowBuilder(sheet, self.budget)
         number = 0
         data: Optional[ET.Element] = None
-        with self._open(name, "sheet_bytes") as part:
-            events = _Events(part, self.budget)
+        with self.open(name, "sheet_bytes") as part:
+            events = Events(part, self.budget)
             for event, e in events:
-                tag = _local(e.tag)
+                tag = local(e.tag)
                 if event == "start":
                     if e is events.root and tag != "worksheet":
                         raise ExcelError(_DAMAGED)
@@ -486,20 +363,20 @@ class _Xlsx:
                         data = e
                     continue
                 if tag == "row" and data is not None:
-                    number = _int(e.get("r"), number + 1)
+                    number = integer(e.get("r"), number + 1)
                     if not 1 <= number <= _MAX_ROW:
                         raise ExcelError(_DAMAGED)
                     cells = self._cells(e, number)
-                    if cells and _true(e.get("hidden")):
+                    if cells and is_true(e.get("hidden")):
                         sheet.hidden_rows.append(number)
                     rows.add(number, cells)
                     data.clear()
                     events.release()
                 elif tag == "sheetData":
                     data = None
-                elif tag == "col" and _true(e.get("hidden")):
+                elif tag == "col" and is_true(e.get("hidden")):
                     sheet.hidden_columns.append(
-                        (_int(e.get("min")), _int(e.get("max")))
+                        (integer(e.get("min")), integer(e.get("max")))
                     )
                     self.budget.take("merges")
                 elif tag == "mergeCell":
@@ -527,21 +404,21 @@ class _Xlsx:
     ) -> Optional[Tuple[str, str, bool]]:
         kind = e.get("t", "n")
         value = formula = inline = None
-        for child in e:
-            tag = _local(child.tag)
+        for item in e:
+            tag = local(item.tag)
             if tag == "v":
-                value = child.text
+                value = item.text
             elif tag == "f":
-                formula = child
+                formula = item
             elif tag == "is":
-                inline = child
-        style = _int(e.get("s"))
+                inline = item
+        style = integer(e.get("s"))
         code, bold = (
             self.styles[style] if 0 <= style < len(self.styles) else (GENERAL, False)
         )
         if value is None or not value.strip():
             if kind == "inlineStr" and inline is not None:
-                text = _clean(_rich_text(inline))
+                text = clean(_rich_text(inline))
                 return (_TEXT, format_text(text, code), bold) if text else None
             if formula is None or kind == "str":  # a formula may give no text
                 return None
@@ -549,51 +426,51 @@ class _Xlsx:
             if len(text) > _MAX_FORMULA_CHARS:
                 text = f"{text[:_MAX_FORMULA_CHARS]}…"
             address = f"{_column_letters(column)}{number}"
-            text = f" ={_CONTROL.sub('', text)}" if text else ""
+            text = f" ={clean(text)}" if text else ""
             return _OTHER, f"[no saved result: {address}{text}]", bold
         if kind == "s":
-            index = _int(value, -1)
+            index = integer(value, -1)
             if not 0 <= index < len(self.texts):
                 raise ExcelError(_DAMAGED)
             text = self.texts[index]
         elif kind in ("str", "inlineStr"):
-            text = _clean(_unescape(value))
+            text = clean(_unescape(value))
         elif kind == "b":
-            return _OTHER, "TRUE" if _true(value.strip()) else "FALSE", bold
+            return _OTHER, "TRUE" if is_true(value.strip()) else "FALSE", bold
         elif kind == "e":
-            return _OTHER, _clean(value), bold
+            return _OTHER, clean(value), bold
         elif kind == "d":  # an ISO date, in Strict files
-            text = _clean(value).replace("T", " ").removesuffix(" 00:00:00")
+            text = clean(value).replace("T", " ").removesuffix(" 00:00:00")
             return _DATE, text, bold
         else:
             try:
-                exact = _exact(value.strip())
+                exact = exact_number(value.strip())
             except (InvalidOperation, ValueError, OverflowError):
                 raise ExcelError(_DAMAGED) from None
             return (*_number_cell(exact, code, self.date1904), bold)
         return (_TEXT, format_text(text, code), bold) if text else None
 
     # -- comments and drawings
-    def _persons(self, relations: Dict[str, _Relation]) -> Dict[str, str]:
+    def _persons(self, relations: Dict[str, Relation]) -> Dict[str, str]:
         names = {}
         for relation in relations.values():
             if relation.kind == "person":
-                for e in self._tree(relation.target):
-                    names[e.get("id", "")] = _clean(e.get("displayName") or "")
+                for e in self.tree(relation.target):
+                    names[e.get("id", "")] = clean(e.get("displayName") or "")
         return names
 
     def _read_extras(self, name: str, sheet: _Sheet, persons: Dict[str, str]) -> None:
         notes: Dict[Tuple[int, int], str] = {}
         threads: Dict[Tuple[int, int], List[str]] = {}
-        for relation in self._relations(name).values():
+        for relation in self.relations(name).values():
             try:
                 if relation.kind == "comments":
                     self._read_notes(relation.target, notes)
                 elif relation.kind == "threadedComment":
                     self._read_threads(relation.target, threads, persons)
                 elif relation.kind == "drawing" and any(
-                    _local(e.tag) in ("graphicFrame", "txBody")
-                    for e in self._tree(relation.target).iter()
+                    local(e.tag) in ("graphicFrame", "txBody")
+                    for e in self.tree(relation.target).iter()
                 ):
                     sheet.notes.append("a chart or text box on this sheet is not read")
             except (ExcelError, ET.ParseError):
@@ -606,13 +483,13 @@ class _Xlsx:
         sheet.comments = {at: text for at, text in notes.items() if text}
 
     def _read_notes(self, name: str, notes: Dict[Tuple[int, int], str]) -> None:
-        root = self._tree(name)
-        names = [_clean(e.text or "") for e in _children(root, "authors")]
-        for e in _children(root, "commentList"):
+        root = self.tree(name)
+        names = [clean(e.text or "") for e in children(root, "authors")]
+        for e in children(root, "commentList"):
             self.budget.take("comments")
-            text = _child(e, "text")
-            author = _int(e.get("authorId"), -1)
-            notes[_position(e.get("ref") or "")] = _comment(
+            text = child(e, "text")
+            author = integer(e.get("authorId"), -1)
+            notes[_position(e.get("ref") or "")] = comment(
                 names[author] if 0 <= author < len(names) else "",
                 _rich_text(text) if text is not None else "",
             )
@@ -623,60 +500,21 @@ class _Xlsx:
         threads: Dict[Tuple[int, int], List[str]],
         persons: Dict[str, str],
     ) -> None:
-        for e in self._tree(name):
+        for e in self.tree(name):
             self.budget.take("comments")
-            text = _child(e, "text")
+            text = child(e, "text")
             threads.setdefault(_position(e.get("ref") or ""), []).append(
-                _comment(
+                comment(
                     persons.get(e.get("personId", ""), ""),
                     (text.text or "") if text is not None else "",
                 )
             )
 
 
-_NUMERAL = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$")
-
-
-def _exact(value: str) -> Decimal:
-    """A stored number, without the noise of its last binary digit."""
-    if not _NUMERAL.match(value):  # float() takes more: 1_000, nan
-        raise ValueError(value)
-    if value.lstrip("-").isdigit():
-        return Decimal(value)
-    number = float(value)
-    if number in (float("inf"), float("-inf")):
-        raise ValueError(value)
-    return Decimal(repr(number))
-
-
-def _comment(author: str, text: str) -> str:
-    text = _clean(text)
-    # Excel starts a note with its author's name.
-    if author and text.startswith(f"{author}:"):
-        text = text[len(author) + 1 :].lstrip()
-    if not text:
-        return ""
-    return f"[comment {author}: {text}]" if author else f"[comment: {text}]"
-
-
 def _read_xlsx(source) -> List[_Sheet]:
     budget = _Budget()
-    try:
-        with zipfile.ZipFile(source) as archive:
-            return [_laid_out(s, budget) for s in _Xlsx(archive, budget).sheets()]
-    except (
-        zipfile.BadZipFile,
-        zlib.error,
-        ET.ParseError,
-        EOFError,
-        OSError,
-        UnicodeDecodeError,  # the name of an entry
-        LookupError,  # an unknown encoding of the XML
-        NotImplementedError,  # a compression method zipfile does not have
-    ):
-        raise ExcelError(_DAMAGED) from None
-    except RuntimeError:  # an entry flagged as encrypted
-        raise ExcelError(_ENCRYPTED) from None
+    with reading(budget), zipfile.ZipFile(source) as archive:
+        return [_laid_out(s, budget) for s in _Xlsx(archive, budget).sheets()]
 
 
 # --- .xls -----------------------------------------------------------------------------
@@ -714,7 +552,7 @@ def _xls_sheet(book, index: int, budget: _Budget) -> _Sheet:
     import xlrd
 
     source = book.sheet_by_index(index)
-    sheet = _Sheet(_clean(source.name), source.visibility != 0)
+    sheet = _Sheet(clean(source.name), source.visibility != 0)
     # A format the file does not define comes from xlrd, with dollars for money.
     codes = {**BUILTIN_FORMATS, **_xls_formats(book)}
     styles = []
@@ -741,7 +579,7 @@ def _xls_sheet(book, index: int, budget: _Budget) -> _Sheet:
             style = source.cell_xf_index(r, c)
             code, bold = styles[style] if 0 <= style < len(styles) else (GENERAL, False)
             if kind == xlrd.XL_CELL_TEXT:
-                text = _clean(value)
+                text = clean(value)
                 if text:
                     cells[c + 1] = _TEXT, format_text(text, code), bold
             elif kind == xlrd.XL_CELL_BOOLEAN:
@@ -750,7 +588,7 @@ def _xls_sheet(book, index: int, budget: _Budget) -> _Sheet:
                 text = xlrd.error_text_from_code.get(value, "#ERROR")
                 cells[c + 1] = _OTHER, text, bold
             else:
-                number = _exact(repr(value))
+                number = exact_number(repr(value))
                 cells[c + 1] = (*_number_cell(number, code, bool(book.datemode)), bold)
         info = source.rowinfo_map.get(r)
         if cells and info is not None and info.hidden:
@@ -764,7 +602,7 @@ def _xls_sheet(book, index: int, budget: _Budget) -> _Sheet:
             sheet.hidden_columns.append((column + 1, column + 1))
     for (r, c), note in source.cell_note_map.items():
         budget.take("comments")
-        text = _comment(_clean(note.author or ""), note.text or "")
+        text = comment(clean(note.author or ""), note.text or "")
         if text:
             budget.take("chars", len(text))
             sheet.comments[r + 1, c + 1] = text
@@ -804,14 +642,8 @@ def _decrypted(source) -> Optional[io.BytesIO]:
 
 
 def _read_ole(filepath: str) -> List[_Sheet]:
-    import olefile
-
     with open(filepath, "rb") as source:
-        try:
-            with olefile.OleFileIO(source) as ole:
-                encrypted = ole.exists("EncryptedPackage")
-        except Exception:  # olefile, too, lets errors of any kind out
-            raise ExcelError(_DAMAGED) from None
+        encrypted = has_encrypted_package(source, _Budget())
         if encrypted:
             source.seek(0)
             package = _decrypted(source)
@@ -834,9 +666,9 @@ def _read(filepath: str) -> List[_Sheet]:
     """The sheets, read by what the file is, not by what it is called."""
     with open(filepath, "rb") as source:
         start = source.read(4096)
-    if start.startswith(_ZIP):
+    if start.startswith(ZIP):
         return _read_xlsx(filepath)
-    if start.startswith(_OLE):
+    if start.startswith(OLE):
         return _read_ole(filepath)
     if start[:2] in (b"\x09\x00", b"\x09\x02", b"\x09\x04", b"\x09\x08"):
         with open(filepath, "rb") as source:  # .xls of before 1995
@@ -941,10 +773,6 @@ def _place_comments(sheet: _Sheet) -> None:
     for number, new in missing.items():
         rows.append(_with_cells(_Row(number, (), "", [], False), new))
     sheet.rows = sorted(rows, key=lambda row: row.number)
-
-
-def _in_cell(text: str) -> str:
-    return text.replace("|", "\\|").replace("\n", "<br>")
 
 
 def _in_paragraph(text: str) -> str:
@@ -1107,9 +935,9 @@ class _Table:
         texts = [escape(text) for text in row.texts]
         if comments:
             for at, column in enumerate(row.columns):
-                comment = comments.get((row.number, column))
-                if comment:
-                    texts[at] = f"{texts[at]} {escape(comment)}".strip()
+                note = comments.get((row.number, column))
+                if note:
+                    texts[at] = f"{texts[at]} {escape(note)}".strip()
         return texts
 
     def _row_line(self, columns: Iterable[int], texts: Iterable[str]) -> str:
@@ -1174,16 +1002,16 @@ class _Table:
             if found:
                 header = found
                 header_line = self._row_line(
-                    header.cells, map(_in_cell, header.cells.values())
+                    header.cells, map(in_cell, header.cells.values())
                 )
                 cells = dict(header.cells)
                 for at in range(found.first, found.last + 1):
                     for column in rows[at].columns:
-                        comment = self.sheet.comments.get((rows[at].number, column))
-                        if comment:
-                            cells[column] = f"{cells.get(column, '')} {comment}".strip()
+                        note = self.sheet.comments.get((rows[at].number, column))
+                        if note:
+                            cells[column] = f"{cells.get(column, '')} {note}".strip()
                 yield _Line(
-                    self._row_line(cells, map(_in_cell, cells.values())),
+                    self._row_line(cells, map(in_cell, cells.values())),
                     table=True,
                     heading=True,
                     gap=after_gap,
@@ -1192,7 +1020,7 @@ class _Table:
                 new_block = False
             else:
                 yield _Line(
-                    self._row_line(row.columns, self._texts(row, _in_cell)),
+                    self._row_line(row.columns, self._texts(row, in_cell)),
                     header_line if header else "",
                     table=True,
                     gap=after_gap,
