@@ -345,6 +345,10 @@ CONTAINER_MAX_TOTAL_BYTES = int(
     get_env_variable("CONTAINER_MAX_TOTAL_BYTES", str(100 * 1024 * 1024))
 )
 
+# Most characters of text POST /text returns for one file; a longer text is
+# refused with a 413 that names both sizes, never cut. 0 means no limit.
+TEXT_EXTRACTION_MAX_CHARS = int(get_env_variable("TEXT_EXTRACTION_MAX_CHARS", "0") or 0)
+
 env_value = get_env_variable("RAG_CHECK_EMBEDDING_CTX_LENGTH", "True").lower()
 RAG_CHECK_EMBEDDING_CTX_LENGTH = True if env_value == "true" else False
 

@@ -109,6 +109,26 @@ _JSON_CONTENT_TYPES = frozenset(
 )
 
 
+_LOGGED_EXTENSIONS = (
+    _BINARY_FILE_EXTENSIONS
+    | _ASIC_EXTENSIONS
+    | OTHER_SPREADSHEET_EXTENSIONS
+    | _JSON_EXTENSIONS
+    | {"csv", "htm", "html", "md", "ppt", "pptx", "rst", "txt", "xml"}
+)
+
+
+def loggable_type(file_ext: str) -> str:
+    """The kind of a file for the log, never a piece of its name.
+
+    What follows the last dot may be a party: "Novak vs.Beta", or "vs.Swift",
+    which is an extension of source code too.
+    """
+    if file_ext in _LOGGED_EXTENSIONS:
+        return file_ext
+    return "code" if file_ext in known_source_ext else "other"
+
+
 def detect_file_encoding(filepath: str) -> str:
     """
     Detect the encoding of a file using BOM markers and chardet for broader support.

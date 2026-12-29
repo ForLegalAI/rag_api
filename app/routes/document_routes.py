@@ -4,6 +4,7 @@ import sys
 import uuid
 from pathlib import Path
 import hashlib
+import logging
 import traceback
 import aiofiles
 import aiofiles.os
@@ -44,6 +45,7 @@ from app.config import (
     EMBEDDING_MAX_QUEUE_SIZE,
     PARALLEL_EXECUTION,
     RAG_DISTANCE_THRESHOLD,
+    TEXT_EXTRACTION_MAX_CHARS,
 )
 from app.scope import file_clause, files_clause, resolve_scope
 
@@ -94,6 +96,7 @@ from app.services.vector_store.async_pg_vector import AsyncPgVector
 from app.utils.async_utils import run_in_executor
 from app.utils.document_loader import (
     get_loader,
+    loggable_type,
     clean_text,
     process_documents,
     cleanup_temp_encoding_file,
@@ -378,6 +381,34 @@ def extract_text_from_documents(documents: List[Document], file_ext: str) -> str
 
     # Remove trailing newline
     return text_content.rstrip("\n")
+
+
+def _check_text_size(text: str, parts: int, file_ext: str, file_id: str) -> None:
+    """Logs how much text a file gave, and refuses more than the limit.
+
+    The name of the file is not logged: it names matters and parties.
+    """
+    size, limit = len(text), TEXT_EXTRACTION_MAX_CHARS
+    too_long = 0 < limit < size
+    logger.log(
+        logging.WARNING if too_long else logging.INFO,
+        "Text extracted | type=%s | parts=%d | chars=%d%s | file_id=%r",
+        loggable_type(file_ext),
+        parts,
+        size,
+        f" | over the limit of {limit}" if too_long else "",
+        # Free text from the client: %r keeps it on one line, and at the end it
+        # cannot pass for another field.
+        file_id[:100],
+    )
+    if too_long:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"The text of this file is too long: {size:,} characters, and the "
+                f"limit is {limit:,}. Please upload a smaller file or a part of it."
+            ),
+        )
 
 
 def _page_number(value) -> Optional[int]:
@@ -1604,6 +1635,8 @@ async def extract_text_from_file(
     or null, ``file`` the attachment's name or null), and ``title`` (null
     unless the loader knows one). Without it the response is unchanged,
     except that ``title`` is added when a loader knows one.
+
+    A text longer than ``TEXT_EXTRACTION_MAX_CHARS`` is answered with 413.
     """
     user_id = get_user_id(request, entity_id)
     validated_temp_file_path = _make_unique_temp_path(user_id, file.filename)
@@ -1628,6 +1661,7 @@ async def extract_text_from_file(
 
         # Extract text content from loaded documents
         text_content = extract_text_from_documents(data, file_ext)
+        _check_text_size(text_content, len(data), file_ext, file_id)
 
         response = {
             "text": text_content,
@@ -1643,7 +1677,9 @@ async def extract_text_from_file(
         return response
 
     except HTTPException as http_exc:
-        logger.error(
+        logger.log(
+            # Over the limit: _check_text_size has logged it, and it is no error.
+            logging.DEBUG if http_exc.status_code == 413 else logging.ERROR,
             "HTTP Exception in extract_text_from_file | Status: %d | Detail: %s",
             http_exc.status_code,
             http_exc.detail,
