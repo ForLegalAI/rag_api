@@ -51,13 +51,15 @@ EXCEL_CONTENT_TYPES = frozenset(
 
 _MAX_CELLS = 2_000_000  # filled cells of one workbook
 _MAX_CHARS = 60_000_000  # text of one workbook
-_MAX_SHEET_BYTES = 768 * 1024 * 1024  # uncompressed XML of all sheets, streamed
-_MAX_PART_BYTES = 256 * 1024 * 1024  # all other parts: texts, styles, comments
-_MAX_ELEMENTS = 1_000_000  # XML elements held at once, some 100 bytes each
+_MAX_SHEET_BYTES = 512 * 1024 * 1024  # uncompressed XML of all sheets, streamed
+_MAX_PART_BYTES = 128 * 1024 * 1024  # all other parts: texts, styles, comments
+_MAX_ELEMENTS = 10_000_000  # XML elements in all; a cell has two or three
+_MAX_HELD_ELEMENTS = 1_000_000  # at once, some 100 bytes each
+_MAX_HELD_BYTES = 32 * 1024 * 1024  # of XML held at once: a row, a text
+_MAX_SILENT_BYTES = 1024 * 1024  # without a tag; a cell has up to 32,767 characters
 _MAX_XLS_BYTES = 64 * 1024 * 1024
 _MAX_MERGES = 100_000
 _MAX_COMMENTS = 100_000
-_MAX_SPIN = 1_000_000  # rounds of hashing a password; Excel writes 100,000
 _MAX_ROW, _MAX_COLUMN = 1_048_576, 16_384
 
 _MAX_REPEAT_CHARS = 200  # a longer merged text is a note, not a label
@@ -124,6 +126,8 @@ class _Budget:
     def __init__(self) -> None:
         self.cells = _MAX_CELLS
         self.chars = _MAX_CHARS
+        self.shared_chars = _MAX_CHARS
+        self.elements = _MAX_ELEMENTS
         self.sheet_bytes = _MAX_SHEET_BYTES
         self.part_bytes = _MAX_PART_BYTES
         self.merges = _MAX_MERGES
@@ -176,7 +180,7 @@ def _number_cell(value: Decimal, code: str, date1904: bool) -> Tuple[str, str]:
     text = format_number(value, code, date1904)
     if is_date_format(code):
         return _DATE, text
-    year = 1900 <= value <= 2100 and re.fullmatch(r"\d{4}", text)
+    year = 1990 <= value <= 2100 and re.fullmatch(r"\d{4}", text)
     return (_YEAR if year else _NUMBER), text
 
 
@@ -199,6 +203,46 @@ class _Part(io.RawIOBase):
             raise ExcelError(_DAMAGED)
         self._tail = data[-8:]
         return data
+
+
+class _Events:
+    """The parser's events for one part, with what it holds bounded.
+
+    Counted per piece of the file, before the events are looked at: a text
+    without an end, or elements that hold nothing, must not get far either.
+    """
+
+    def __init__(self, part: _Part, budget: _Budget):
+        self._part = part
+        self._budget = budget
+        self.root: Optional[ET.Element] = None
+        self.release()
+
+    def release(self) -> None:
+        """Says that what was read so far has been dropped."""
+        self._elements = self._bytes = 0
+
+    def __iter__(self) -> Iterator[Tuple[str, ET.Element]]:
+        parser = ET.XMLPullParser(("start", "end"))
+        silent = 0
+        while data := self._part.read(1 << 16):
+            parser.feed(data)
+            events = list(parser.read_events())
+            silent = 0 if events else silent + len(data)
+            self._elements += len(events) // 2
+            self._bytes += len(data)
+            self._budget.take("elements", len(events) // 2)
+            if (
+                silent > _MAX_SILENT_BYTES
+                or self._elements > _MAX_HELD_ELEMENTS
+                or self._bytes > _MAX_HELD_BYTES
+            ):
+                raise ExcelError(_TOO_LARGE)
+            if self.root is None and events:
+                self.root = events[0][1]
+            yield from events
+        parser.close()
+        yield from parser.read_events()
 
 
 def _local(tag: str) -> str:
@@ -320,10 +364,9 @@ class _Xlsx:
 
     def _tree(self, name: str) -> ET.Element:
         with self._open(name) as part:
-            events = ET.iterparse(part, ("start",))
-            for count, _ in enumerate(events):
-                if count > _MAX_ELEMENTS:
-                    raise ExcelError(_TOO_LARGE)
+            events = _Events(part, self.budget)
+            for _ in events:
+                pass
             return events.root
 
     def _relations(self, name: str) -> Dict[str, _Relation]:
@@ -396,18 +439,14 @@ class _Xlsx:
 
     def _read_texts(self, name: str) -> None:
         with self._open(name) as part:
-            root = None
-            held = 0
-            for event, e in ET.iterparse(part, ("start", "end")):
-                if event == "start":
-                    root = e if root is None else root
-                    held += 1
-                    if held > _MAX_ELEMENTS:
-                        raise ExcelError(_TOO_LARGE)
-                elif _local(e.tag) == "si":
-                    self.texts.append(_clean(_rich_text(e)))
-                    root.clear()
-                    held = 0
+            events = _Events(part, self.budget)
+            for event, e in events:
+                if event == "end" and _local(e.tag) == "si":
+                    text = _clean(_rich_text(e))
+                    self.budget.take("shared_chars", len(text))
+                    self.texts.append(text)
+                    events.root.clear()
+                    events.release()
 
     def _read_styles(self, name: str) -> None:
         codes = dict(BUILTIN_FORMATS)
@@ -436,20 +475,14 @@ class _Xlsx:
         rows = _RowBuilder(sheet, self.budget)
         number = 0
         data: Optional[ET.Element] = None
-        root: Optional[ET.Element] = None
-        held = 0
         with self._open(name, "sheet_bytes") as part:
-            for event, e in ET.iterparse(part, ("start", "end")):
+            events = _Events(part, self.budget)
+            for event, e in events:
                 tag = _local(e.tag)
                 if event == "start":
-                    held += 1
-                    if held > _MAX_ELEMENTS:
-                        raise ExcelError(_TOO_LARGE)
-                    if root is None:
-                        root = e
-                        if tag != "worksheet":
-                            raise ExcelError(_DAMAGED)
-                    elif tag == "sheetData":
+                    if e is events.root and tag != "worksheet":
+                        raise ExcelError(_DAMAGED)
+                    if tag == "sheetData":
                         data = e
                     continue
                 if tag == "row" and data is not None:
@@ -461,7 +494,7 @@ class _Xlsx:
                         sheet.hidden_rows.append(number)
                     rows.add(number, cells)
                     data.clear()
-                    held = 0
+                    events.release()
                 elif tag == "sheetData":
                     data = None
                 elif tag == "col" and _true(e.get("hidden")):
@@ -473,8 +506,9 @@ class _Xlsx:
                     self.budget.take("merges")
                     sheet.merges.append(_range(e.get("ref") or ""))
                     e.clear()
-                elif data is None and root is not None and len(root) > 1:
-                    root.remove(root[0])  # settings, rules: read and dropped
+                elif data is None and len(events.root) > 1:
+                    events.root.remove(events.root[0])  # settings, rules: dropped
+                    events.release()
 
     def _cells(self, row: ET.Element, number: int) -> Dict[int, Tuple[str, str, bool]]:
         cells: Dict[int, Tuple[str, str, bool]] = {}
@@ -600,12 +634,17 @@ class _Xlsx:
             )
 
 
+_NUMERAL = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$")
+
+
 def _exact(value: str) -> Decimal:
     """A stored number, without the noise of its last binary digit."""
-    if value.lstrip("-").isascii() and value.lstrip("-").isdigit():
+    if not _NUMERAL.match(value):  # float() takes more: 1_000, nan
+        raise ValueError(value)
+    if value.lstrip("-").isdigit():
         return Decimal(value)
     number = float(value)
-    if number != number or number in (float("inf"), float("-inf")):
+    if number in (float("inf"), float("-inf")):
         raise ValueError(value)
     return Decimal(repr(number))
 
@@ -771,13 +810,6 @@ def _read_ole(filepath: str) -> List[_Sheet]:
         try:
             with olefile.OleFileIO(source) as ole:
                 encrypted = ole.exists("EncryptedPackage")
-                if encrypted:
-                    info = ole.openstream("EncryptionInfo").read(1 << 20)
-                    spin = re.search(rb'spinCount="(\d+)"', info)
-                    if spin and int(spin[1][:12]) > _MAX_SPIN:
-                        raise ExcelError(_ENCRYPTED)
-        except ExcelError:
-            raise
         except Exception:  # olefile, too, lets errors of any kind out
             raise ExcelError(_DAMAGED) from None
         if encrypted:
@@ -925,6 +957,7 @@ class _Header(NamedTuple):
     last: int
     cells: Dict[int, str]
     typed: Dict[int, str]  # kinds of the row below, by column
+    bold: bool
 
 
 class _Table:
@@ -945,6 +978,9 @@ class _Table:
         kinds = set(row.kinds)
         if not kinds <= {_TEXT, _YEAR, _DATE, _COMMENT}:
             return None
+        years = [int(t) for k, t in zip(row.kinds, row.texts) if k == _YEAR]
+        if any(abs(a - b) > 1 for a, b in zip(years, years[1:])):
+            return None  # amounts that look like years
         cells = {}
         for column, kind, text in zip(row.columns, row.kinds, row.texts):
             if kind == _COMMENT:
@@ -995,13 +1031,10 @@ class _Table:
                     index,
                     {c: " / ".join(texts) for c, texts in sorted(joined.items())},
                     dict(zip(below.columns, below.kinds)),
+                    row.bold,
                 )
-            groups = self.wide.get(row.number)
-            if not groups or any(
-                m.left <= self.columns[0] and m.right >= self.columns[-1]
-                for m in groups
-            ):
-                return None  # only a row of groups can stand above a header
+            if row.number not in self.wide or row.columns == (self.columns[0],):
+                return None  # only a row of groups, not a title, stands above it
         return None
 
     def _is_header(
@@ -1014,7 +1047,7 @@ class _Table:
         row, below = self.rows[index], self.rows[index + 1]
         if (
             _TEXT not in row.kinds
-            or len(cells) < 2
+            or len({text for _, text in cells.values()}) < 2  # a merged title
             or len(cells) < 0.6 * len(self.columns)
             or len(below.columns) < 2
             or below.number > row.number + 2  # one empty row, as a spacer
@@ -1024,7 +1057,11 @@ class _Table:
         for column, (kind, text) in cells.items():
             if kind != _TEXT and kinds.get(column, _NUMBER) != _NUMBER:
                 return False  # a year or a date heads numbers, not more dates
+        number = below.number
         for later in self.rows[index + 1 : index + 11]:
+            if later.number > number + 1 or len(later.columns) < 2:
+                break  # another table may have the same header
+            number = later.number
             for column, text in zip(later.columns, later.texts):
                 if column in cells and cells[column][1] == text:
                     return False  # a value of the column, not its name
@@ -1032,6 +1069,28 @@ class _Table:
             return True
         typed = {c for c, kind in kinds.items() if kind in "nydo" and c in cells}
         return bool(typed) and (grouped or len(cells) > 2)
+
+    def _still_holds(
+        self, old: _Header, new: _Header, titled: bool, after_gap: bool
+    ) -> Optional[bool]:
+        """Whether the header in force also heads what follows ``new``, a row
+        that could be a header too: a subtotal, a remark. None if unclear."""
+        if new.cells == old.cells or new.last > new.first:
+            return False
+        if not self._continues(old, self.rows[new.last + 1]):
+            return False
+        if titled:
+            at = new.first - 1
+            title = self.rows[at]
+            heads_block = (
+                title.bold
+                or title.number in self.wide
+                or (at and title.number > self.rows[at - 1].number + 1)
+            )
+            return False if new.bold or heads_block else None
+        if not after_gap or (old.bold and not new.bold):
+            return True
+        return False if new.bold else None
 
     @staticmethod
     def _continues(header: _Header, row: _Row) -> bool:
@@ -1097,6 +1156,7 @@ class _Table:
             row = rows[index]
             after_gap = gap(row)
             titled, new_block = new_block, new_block or after_gap
+            in_force = header
             if header and (after_gap or titled) and not self._continues(header, row):
                 header = None
             found = (
@@ -1104,6 +1164,11 @@ class _Table:
                 if new_block or row.bold or row.number in self.wide
                 else None
             )
+            if found and in_force:
+                holds = self._still_holds(in_force, found, titled, after_gap)
+                if holds is not False:
+                    # Rather no header for the chunks that follow than a wrong one.
+                    found, header = None, in_force if holds else None
             # One text alone can be the title of another block.
             new_block = len(row.columns) == 1 and row.kinds == _TEXT
             if found:
@@ -1209,15 +1274,36 @@ def _sheet_text(sheet: _Sheet, budget: _Budget) -> str:
 
 
 # --- chunks for embedding ------------------------------------------------------------
+_BAR = re.compile(r"(?<!\\)\|")  # between cells; one in a text is escaped
+
+
+def _continued(title: str, header: str, line: _Line, at: int, size: int) -> str:
+    """What stands before the rest of a line cut at ``at``.
+
+    A row goes on in its own column: its first cell is repeated and those
+    already given are left empty, so that no amount moves under another header.
+    """
+    if line.table:
+        cells = _BAR.split(line.text[:at])[1:]
+        first = cells[0].strip()
+        if len(first) > 60:
+            first = f"{first[:59].rstrip(chr(92))}…"
+        row = "| " if len(cells) == 1 else f"| {first} |{'  |' * (len(cells) - 2)} "
+        lead = "\n".join(part for part in (title, header, row) if part)
+        if len(lead) <= size // 2:
+            return lead
+    # Too wide for that: no header, so that nothing is read under a wrong one.
+    return f"{title}\n… "
+
+
 def _short_header(header: str, most: int) -> str:
     """The header as repeated in every chunk; without a room for it, none."""
     if len(header) <= most:
         return header
-    cells = re.split(r"(?<!\\)\|", header)[1:-1]
+    cells = [cell.strip() for cell in _BAR.split(header)[1:-1]]
     each = most // len(cells) - 3
     if each < 4:
         return ""
-    cells = [c.strip() for c in cells]
     cells = [c if len(c) <= each else f"{c[: each - 1]}…" for c in cells]
     return f"| {' | '.join(cells)} |"
 
@@ -1225,9 +1311,10 @@ def _short_header(header: str, most: int) -> str:
 def _sheet_chunks(sheet: _Sheet, budget: _Budget, size: int) -> Iterator[Document]:
     """The sheet in chunks of whole rows, each with the sheet's name and header.
 
-    ``chunk_prefix`` is how many characters at the start are repeated, and
-    ``chunk_join`` what a row cut in two had at the cut; the full text of the
-    file (``GET /documents/{id}/context``) is put together with them.
+    A row longer than a chunk goes on in the next. ``chunk_prefix`` is how many
+    characters at the start are repeated, and ``chunk_join`` what the row had at
+    the cut; the full text of the file (``GET /documents/{id}/context``) is put
+    together with them.
     """
     title = _title(sheet)
     short_title = title if len(title) <= size // 4 else f"{title[: size // 4 - 1]}…"
@@ -1259,16 +1346,21 @@ def _sheet_chunks(sheet: _Sheet, budget: _Budget, size: int) -> Iterator[Documen
             header = headers[line.header]
             lead = f"{short_title}\n{header}\n" if header else f"{short_title}\n"
             prefix, join = len(lead), None
-            rest, room = line.text, size - len(lead)
-            while len(rest) > room:
-                cut = max(rest.rfind(" ", 0, room), rest.rfind("\n", 0, room))
-                if cut > room // 2:
-                    piece, after, rest = rest[:cut], rest[cut], rest[cut + 1 :]
+            at = 0  # where in the line the chunk goes on
+            while len(lead) + len(line.text) - at > size:
+                end = at + size - len(lead)
+                cut = max(line.text.rfind(" ", at, end), line.text.rfind("\n", at, end))
+                if cut <= at + (end - at) // 2:  # a word without an end
+                    cut = end - 1 if line.text[end - 1] == "\\" else end
+                    join_next = ""
                 else:
-                    piece, after, rest = rest[:room], "", rest[room:]
-                text = lead + piece
+                    join_next = line.text[cut]
+                text = lead + line.text[at:cut]
                 yield document()
-                join = after
+                at, join = cut + len(join_next), join_next
+                lead = _continued(short_title, header, line, at, size)
+                prefix = len(lead)
+            rest = line.text[at:]
             text = lead + rest
         current = line.text if line.heading else line.header
     yield document()

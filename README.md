@@ -59,10 +59,10 @@ An `.odt` is read from its XML and converted with **pandoc**. On `/text` it give
 
 Each sheet is one Markdown table under `## <sheet name>`, so that every value stays under its own column. What a file is, is told by its content, not by its name. Macros are never run or read.
 
-- **Layout:** a title above the table is plain text. Empty rows and columns are left out. A header is recognised only when it clearly is one (up to three rows, joined as `2025 / CZK`); otherwise the columns are headed by their letters (`A`, `B`, …). A label merged over several rows is repeated on each of them, a merged number is not.
+- **Layout:** a title above the table is plain text. Empty rows and columns are left out. A header is recognised by its texts, bold type and the values under it (up to three rows, joined as `2025 / CZK`); otherwise the columns are headed by their letters (`A`, `B`, …). A first row of only texts above numbers is taken for a header even if it is data. A label merged over several rows is repeated on each of them, a merged number is not.
 - **Numbers** are shown as in Excel, without thousands separators: `21%`, `-1493.75 Kč`, `00012345`, `2026-01-15`, `30:15`. When Excel hides something, the exact value follows: `21% [0.2149]`, `1235 [1234567]`. Rounding below 0.01 %, and rounding money to two decimal places, is not marked. A currency is shown only when the file itself defines it.
 - **Marked:** hidden sheets, rows and columns (their content is read), comments (`[comment Novák: …]`), formulas saved without a result (`[no saved result: C9 =SUM(C5:C8)]`; an `.xls` does not say this), workbooks calculated only on request, and charts and text boxes, which are not read (not told for `.xls`).
-- **Embedding:** chunks hold whole rows, each with the sheet's name and the header; `metadata.sheet` names the sheet. `GET /documents/{id}/context` leaves the repeated lines out.
+- **Embedding:** chunks hold whole rows, each with the sheet's name and, when one was recognised, the header (left out where it is unclear whether it still applies). A row longer than a chunk goes on in the next one in its own columns, with its first cell repeated. `metadata.sheet` names the sheet. `GET /documents/{id}/context` leaves the repeated lines out.
 - **Errors:** a damaged or password-protected file, one over 2 million filled cells or otherwise too large, a web page or text file named `.xls`, and `.xlsb` and `.ods` are answered with a 400 that says so. At most two workbooks are read at once; others wait.
 
 ## Data-box messages (`.zfo`)

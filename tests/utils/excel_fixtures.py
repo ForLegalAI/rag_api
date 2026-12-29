@@ -65,3 +65,19 @@ def sheet_xml(inner: str, data: bytes = None) -> bytes:
 
 def rows_xml(inner: str) -> bytes:
     return sheet_xml(f"<sheetData>{inner}</sheetData>")
+
+
+def shared(strings_xml: str, inner: str) -> bytes:
+    """A workbook with shared strings, as Excel writes it (openpyxl does not)."""
+    parts = {
+        "sharedStrings.xml": f'<sst xmlns="{MAIN}">{strings_xml}</sst>',
+        "sheet1.xml": f'<worksheet xmlns="{MAIN}">{inner}</worksheet>',
+        "sheet2.xml": f'<worksheet xmlns="{MAIN}"/>',
+        "sheet3.xml": f'<worksheet xmlns="{MAIN}"/>',
+        "sheet1.xml.rels": "<Relationships/>",
+    }
+
+    def change(name, part):
+        return parts.get(name.rsplit("/", 1)[-1], part)
+
+    return replaced((FIXTURES / "excel_damages.xlsx").read_bytes(), change)

@@ -94,6 +94,7 @@ class _Section:
     thousands: int = 0  # shown divided by 1000 this many times
     has_date: bool = False
     elapsed: bool = False  # [h]:mm, not a time of day
+    seconds: bool = False
 
 
 def plain_number(value: Decimal) -> str:
@@ -139,8 +140,8 @@ def _parse_section(code: str) -> _Section:
             found = _CONDITION.match(value)
             if found:
                 condition = (found[1], Decimal(found[2]))
-            elif value.startswith("$"):  # [$Kč-405]; [$-405] is only a language
-                literal = value[1:].rsplit("-", 1)[0]
+            elif value.startswith("$"):  # [$Kč-405], [$Kč-cs-CZ]; [$-405] is a language
+                literal = value[1:].split("-", 1)[0]
             elif value and not value.lower().strip("hms"):
                 elapsed = True
                 letters += value.lower()
@@ -200,6 +201,8 @@ def _parse_section(code: str) -> _Section:
             or "d" in letters
             or not ("h" in letters or "s" in letters),
             elapsed=elapsed,
+            # A format of only minutes and seconds would read as hours.
+            seconds="s" in letters or "h" not in letters,
         )
     if not known or (in_decimals and not whole and not decimals):
         return _Section("unknown", condition)
@@ -291,7 +294,7 @@ def _joined(section: _Section, value: Decimal, number: str) -> str:
         if "(" in prefix:
             suffix = suffix.replace(")", "", 1)
         spaced = prefix[-1:].isspace()
-        prefix = prefix.strip("-( \u00a0") + (" " if spaced else "")
+        prefix = prefix.strip("-\u2012\u2013\u2212( \u00a0") + (" " if spaced else "")
     if value < 0:
         number = f"-{number}"
     return _SPACES.sub(" ", f"{prefix}{number}{suffix}").strip()
@@ -328,16 +331,17 @@ def _clock(seconds: int, with_seconds: bool) -> str:
 def _date(value: Decimal, section: _Section, date1904: bool) -> str:
     seconds = int((value * 86400).to_integral_value(rounding=ROUND_HALF_UP))
     days, rest = divmod(seconds, 86400)
+    precise = section.seconds or bool(rest % 60)
     invalid = f"{plain_number(value)} [not a valid date]"
     if section.elapsed:
-        text = _clock(abs(seconds), bool(seconds % 60))
+        text = _clock(abs(seconds), precise)
         return f"-{text}" if seconds < 0 else text
     if not section.has_date and 0 <= value < 1:
-        return _clock(rest, bool(rest % 60)) if not days else "24:00"
+        return _clock(rest, precise) if not days else "24:00"
     if not section.has_date and 1 <= value < 366:
         # A sum of hours in a format for the time of day: 30:15 shown as 6:15.
-        shown = _clock(rest, bool(rest % 60))
-        return f"{shown} [{_clock(seconds, bool(rest % 60))}]"
+        shown = _clock(rest, precise)
+        return f"{shown} [{_clock(seconds, precise)}]"
     if date1904:
         start = datetime(1904, 1, 1)
     elif days >= 61:
@@ -350,7 +354,7 @@ def _date(value: Decimal, section: _Section, date1904: bool) -> str:
         return invalid
     moment = start + timedelta(days=days)
     text = f"{moment:%Y-%m-%d}" if moment.year >= 1000 else str(moment.date())
-    return f"{text} {_clock(rest, bool(rest % 60))}" if rest else text
+    return f"{text} {_clock(rest, precise)}" if rest else text
 
 
 def format_number(value: Decimal, code: str, date1904: bool = False) -> str:

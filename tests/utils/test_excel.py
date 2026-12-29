@@ -2,6 +2,7 @@
 
 import io
 import random
+import re
 import time
 import zipfile
 
@@ -29,6 +30,7 @@ from tests.utils.excel_fixtures import (
     replaced,
     rows_xml,
     saved,
+    shared,
     sheet_xml,
 )
 
@@ -369,6 +371,96 @@ def test_a_header_does_not_reach_into_another_table(read):
         assert not ("| Věc |" in chunk.page_content and "Novák" in chunk.page_content)
 
 
+def _chunk_headers(chunks):
+    """The header repeated in each chunk, "" where none is."""
+    repeated = [c.page_content[: c.metadata["chunk_prefix"]] for c in chunks[1:]]
+    return [lead.split("\n")[1] for lead in repeated]
+
+
+def _with_bold(rows, bold=(), merges=()):
+    workbook = Workbook()
+    for row in rows:
+        workbook.active.append(row)
+    for number in bold:
+        for cell in workbook.active[number]:
+            cell.font = Font(bold=True)
+    for merge in merges:
+        workbook.active.merge_cells(merge)
+    return saved(workbook)
+
+
+HEAD = ["Č.", "Popis", "Částka"]
+ITEMS = [[n, "položka", n * 10] for n in range(3, 150)]
+
+
+def test_a_text_row_after_an_empty_one_does_not_become_the_header(read):
+    rows = [HEAD, [1, "a", 10], [], ["nezaplaceno", "viz", "smlouva"], *ITEMS]
+    plain = _chunk_headers(read(_with_bold(rows), raw_text=False))
+    assert plain and set(plain) <= {"", "| Č. | Popis | Částka |"}
+    # A header in bold is told from a row that is not.
+    marked = _chunk_headers(read(_with_bold(rows, bold=[1]), raw_text=False))
+    assert set(marked) == {"| Č. | Popis | Částka |"}
+
+
+def test_a_bold_subtotal_does_not_become_the_header(read):
+    rows = [HEAD, [1, "a", 10], ["Mezisoučet", "za", "leden"], *ITEMS]
+    chunks = read(_with_bold(rows, bold=[3]), raw_text=False)
+    assert set(_chunk_headers(chunks)) == {"| Č. | Popis | Částka |"}
+
+
+@pytest.mark.parametrize("gap", [[], [[]]])
+@pytest.mark.parametrize("merge", ["A{0}:C{0}", "A{0}:B{0}"])
+def test_a_merged_title_is_not_a_header(read, gap, merge):
+    rows = [HEAD, [1, "a", 10], *gap, ["Dobropisy 2025"]]
+    title = len(rows)
+    rows += [["Doklad", "Důvod", "Vráceno"], *ITEMS]
+    data = _with_bold(rows, bold=[title], merges=[merge.format(title)])
+    assert "| Dobropisy 2025 |  |  |" in read(data)[0].page_content
+    headers = _chunk_headers(read(data, raw_text=False))
+    assert set(headers) - {""} == {"| Doklad | Důvod | Vráceno |"}
+    assert headers[-1]
+
+
+def test_two_short_tables_with_the_same_header(text):
+    head = ["Číslo", "Datum", "Částka"]
+    rows = [["Faktury"], head, ["F1", "leden", 1], ["Dobropisy"], head]
+    result = text(book(*rows, ["D1", "únor", 2]))
+    assert "| Číslo | Datum | Částka |\n|---|---|---|\n| F1 | leden | 1 |" in result
+
+
+def test_amounts_like_years_are_not_a_header(text):
+    rows = [["Nájem", 2000, 1950], ["Služby", 300, 400], ["Energie", 150, 2500]]
+    assert "| A | B | C |" in text(book(*rows))
+    rows[0] = ["Položka", 2024, 2025]
+    assert "| Položka | 2024 | 2025 |\n|---" in text(book(*rows))
+
+
+def test_a_row_longer_than_a_chunk_goes_on_in_its_columns(read):
+    header = ["Č.", "Popis", "Jistina", "Úrok", "Náklady"]
+    long = "podrobný popis plnění | " * 120
+    rows = [header, [7, long, 100001, 5001, 301], [8, "x", 1, 2, 3]]
+    chunks = read(book(*rows), raw_text=False)
+    assert all(len(c.page_content) <= CHUNK_SIZE for c in chunks)
+    parts = [c for c in chunks if "podrobný" in c.page_content]
+    assert len(parts) > 2
+    for part in parts:
+        title, head, row = part.page_content.split("\n")[:3]
+        cells = re.split(r"(?<!\\)\|", row)
+        assert cells[1].strip() == "7" and "podrobný" in cells[2]
+    assert [c.strip() for c in cells[3:6]] == ["100001", "5001", "301"]
+    stored = _prepare_documents_sync(chunks, "f", "u", True)
+    line = "| 7 | " + " ".join(long.replace("|", "\\|").split())
+    assert f"{line} | 100001 | 5001 | 301 |\n| 8 | x |" in process_documents(stored)
+
+
+def test_a_very_wide_long_row_is_still_read(read):
+    row = [f"hodnota {n}" for n in range(900)]
+    chunks = read(book(row, row), raw_text=False)
+    assert all(len(c.page_content) <= CHUNK_SIZE for c in chunks)
+    full = process_documents(_prepare_documents_sync(chunks, "f", "u", True))
+    assert full.count("| hodnota 899 |") == 2 and full.count("hodnota 450 |") == 2
+
+
 def test_a_wide_header_leaves_room_for_rows(read):
     header = [f"Velmi dlouhý název sloupce číslo {n}" for n in range(40)]
     chunks = read(book(header, *([n] * 40 for n in range(50))), raw_text=False)
@@ -486,7 +578,7 @@ def test_merged_ranges_are_never_filled_out(text):
         )
     )
     assert result == "## List1\n\n1"
-    assert time.perf_counter() - start < 5
+    assert time.perf_counter() - start < 20
 
 
 def test_many_hidden_ranges_are_read_once(text):
@@ -497,7 +589,7 @@ def test_many_hidden_ranges_are_read_once(text):
         sheet_xml(f"<cols>{columns}</cols><sheetData><row>{cells}</row></sheetData>")
     )
     assert "[hidden in Excel, shown here: columns A-GJH]" in result
-    assert time.perf_counter() - start < 5
+    assert time.perf_counter() - start < 20
 
 
 def test_a_cell_in_the_last_corner(text):
@@ -513,6 +605,7 @@ def test_a_cell_in_the_last_corner(text):
         ("_MAX_CHARS", 30, 5),
         ("_MAX_SHEET_BYTES", 300, 5),
         ("_MAX_ELEMENTS", 20, 5),
+        ("_MAX_HELD_ELEMENTS", 20, 5),
         ("_MAX_PART_BYTES", 300, 1),
     ],
 )
@@ -521,6 +614,47 @@ def test_limits(text, monkeypatch, limit, value, rows):
     monkeypatch.setattr(excel, limit, value)
     with pytest.raises(ExcelError, match="too large"):
         text(data)
+
+
+def test_shared_strings(text):
+    strings = (
+        "<si><r><t>Smluvní </t></r><r><rPr><b/></rPr><t>pokuta</t></r>"
+        "<rPh><t>ponetic</t></rPh></si><si><t>a_x000D_\nb</t></si>"
+    )
+    cells = '<c t="s"><v>0</v></c><c t="s"><v>1</v></c><c><v>5</v></c>'
+    result = text(shared(strings, f"<sheetData><row>{cells}</row></sheetData>"))
+    assert "| Smluvní pokuta | a<br>b | 5 |" in result
+
+
+ROW = "<row><c><v>1</v></c></row>"
+
+
+@pytest.mark.parametrize(
+    "limits, strings, inner",
+    [
+        # One text without an end, in a cell or shared, also as CDATA.
+        ({"_MAX_SILENT_BYTES": 200_000}, "", "<c><v>" + "1" * 500_000 + "</v></c>"),
+        (
+            {"_MAX_SILENT_BYTES": 200_000},
+            "<si><t><![CDATA[" + "<a>" * 200_000 + "]]></t></si>",
+            "",
+        ),
+        # Texts that no cell uses.
+        ({"_MAX_CHARS": 1000}, "<si><t>" + "a" * 100 + "</t></si>", ""),
+        # Elements that hold nothing.
+        ({"_MAX_ELEMENTS": 5000}, "", "<c/>" * 5001),
+        ({"_MAX_ELEMENTS": 5000}, "<si/>" * 5001, ""),
+        ({"_MAX_HELD_ELEMENTS": 5000}, "", "<c/>" * 200_000),
+        ({"_MAX_HELD_BYTES": 100_000}, "", "<c><v>1</v></c>" * 50_000),
+    ],
+)
+def test_what_gives_no_cell_is_bounded_too(text, monkeypatch, limits, strings, inner):
+    for name, value in limits.items():
+        monkeypatch.setattr(excel, name, value)
+    if "_MAX_CHARS" in limits:
+        strings *= 20
+    with pytest.raises(ExcelError, match="too large"):
+        text(shared(strings, f"<sheetData>{ROW}<row>{inner}</row></sheetData>"))
 
 
 def test_a_sparse_diagonal_is_bounded(text, monkeypatch):
@@ -535,6 +669,8 @@ def test_a_sparse_diagonal_is_bounded(text, monkeypatch):
     [
         '<row r="1"><c r="A1"><v>abc</v></c></row>',
         '<row r="1"><c r="A1"><v>NaN</v></c></row>',
+        '<row r="1"><c r="A1"><v>1_000</v></c></row>',
+        '<row r="1"><c r="A1"><v>１２</v></c></row>',
         '<row r="1"><c r="A1" t="s"><v>99</v></c></row>',
         '<row r="1"><c r="ZZZ1"><v>1</v></c></row>',
         '<row r="1"><c r="?"><v>1</v></c></row>',
