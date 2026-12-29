@@ -15,6 +15,13 @@ import chardet
 from langchain_core.documents import Document
 
 from app.utils.errors import ReaderMisconfigured, ReaderUnavailable
+from app.utils.excel import (
+    EXCEL_CONTENT_TYPES,
+    EXCEL_EXTENSIONS,
+    OTHER_SPREADSHEET_EXTENSIONS,
+    ExcelLoader,
+    join_sheet_chunk,
+)
 from app.utils.odt import ODT_EXTENSIONS, ODT_MEDIA_TYPE, OdtLoader
 from app.utils.zfo import ZFO_EXTENSIONS, ZFO_MEDIA_TYPE, ZfoLoader
 from app.utils.containers import strip_chunk_context_line
@@ -50,7 +57,6 @@ from langchain_community.document_loaders import (
     UnstructuredXMLLoader,
     UnstructuredRSTLoader,
     UnstructuredRTFLoader,
-    UnstructuredExcelLoader,
     UnstructuredPowerPointLoader,
     UnstructuredEmailLoader,
 )
@@ -68,11 +74,12 @@ _IMAGE_EXTENSIONS = frozenset(
 # so it belongs here too, as do raster image formats.
 _BINARY_FILE_EXTENSIONS = (
     frozenset(
-        {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "msg", "eml", "rtf"}
+        {"pdf", "doc", "docx", "ppt", "pptx", "epub", "msg", "eml", "rtf"}
     )
     | _IMAGE_EXTENSIONS
     | ZFO_EXTENSIONS
     | ODT_EXTENSIONS
+    | EXCEL_EXTENSIONS
 )
 
 # ASiC signature containers (ZIP). Not read yet: a ZIP needs its own safety
@@ -359,11 +366,11 @@ def get_loader(
     ]:
         # Standalone images (scanned exhibits, screenshots) run through OCR.
         loader = ImageOCRLoader(filepath)
-    elif file_ext in ["xls", "xlsx"] or file_content_type in [
-        "application/vnd.ms-excel",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ]:
-        loader = UnstructuredExcelLoader(filepath)
+    elif (
+        file_ext in EXCEL_EXTENSIONS | OTHER_SPREADSHEET_EXTENSIONS
+        or content_type in EXCEL_CONTENT_TYPES
+    ):
+        loader = ExcelLoader(filepath, raw_text=raw_text)
     elif file_ext in _JSON_EXTENSIONS or content_type in _JSON_CONTENT_TYPES:
         loader = AutoEncodingTextLoader(filepath)
     elif file_ext in known_source_ext or (
@@ -445,6 +452,10 @@ def process_documents(documents: List[Document]) -> str:
         if last_part is not None and part != last_part:
             processed_text = processed_text.rstrip("\n") + "\n\n"
         last_part = part
+        if "sheet" in doc.metadata:
+            # Rows never overlap, and equal ones must not be taken for one.
+            processed_text = join_sheet_chunk(processed_text, new_content, doc.metadata)
+            continue
         if processed_text.endswith(new_content[:CHUNK_OVERLAP]):
             processed_text += new_content[CHUNK_OVERLAP:]
         else:
