@@ -97,6 +97,21 @@ class _Section:
     seconds: bool = False
 
 
+_NUMERAL = re.compile(r"[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$")
+
+
+def exact_number(value: str) -> Decimal:
+    """A stored number, without the noise of its last binary digit."""
+    if not _NUMERAL.match(value):  # float() takes more: 1_000, nan
+        raise ValueError(value)
+    if value.lstrip("-").isdigit():
+        return Decimal(value)
+    number = float(value)
+    if number in (float("inf"), float("-inf")):
+        raise ValueError(value)
+    return Decimal(repr(number))
+
+
 def plain_number(value: Decimal) -> str:
     """The number itself: up to 15 digits, no exponent, no needless zeros."""
     if not value:
